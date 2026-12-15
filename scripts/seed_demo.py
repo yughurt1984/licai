@@ -109,7 +109,7 @@ async def _clear_user_tables():
 async def seed_into():
     """直接调 database API, 不走 HTTP. 服务器没启动时也能跑."""
     from database import (
-        init_db, add_holding, add_position_action,
+        init_db, add_holding, add_position_action, upsert_symbol_contract_meta,
     )
     from services.position_ledger import compute_position_state
     from database import get_position_actions, update_holding
@@ -135,7 +135,7 @@ async def seed_into():
         cost = (await _close_on(code, buy_date)) or cost
         await add_holding(code, name, shares, cost)
         await add_position_action(code, "BUY", cost, shares,
-                                  trade_date=buy_date, note="initial (demo)")
+                                  trade_date=buy_date, note="initial (demo)", name=name)
         actions = await get_position_actions(code, limit=500)
         state = compute_position_state(actions, stock_code=code)
         if state["shares"] > 0:
@@ -147,11 +147,14 @@ async def seed_into():
         price = f.get("nav") or f.get("price")
         await add_holding(f["code"], f["name"], f["shares"], price,
                           sub_assets_type=f.get("sub_assets_type"),
-                          purchase_date=buy_date,
-                          coupon_rate=f.get("coupon_rate"),
-                          maturity_date=f.get("maturity_date"))
+                          trade_at=buy_date)
+        # 固收合约属性归 symbol_dict, 不再写入 holdings。
+        await upsert_symbol_contract_meta(
+            f["code"], yield_rate=f.get("coupon_rate"),
+            expire_date=f.get("maturity_date"),
+            sub_assets_type=f.get("sub_assets_type"))
         await add_position_action(f["code"], "BUY", price, f["shares"],
-                                  trade_date=buy_date, note="initial (demo)")
+                                  trade_date=buy_date, note="initial (demo)", name=f["name"])
         actions = await get_position_actions(f["code"], limit=500)
         state = compute_position_state(actions, stock_code=f["code"])
         if state["shares"] > 0:

@@ -1,73 +1,122 @@
 import { describe, expect, it } from 'vitest'
 
-import { estimateFee, resolveFee } from '../helpers'
+import { brokersOfType } from '../helpers'
 
-// 券商费率固件。真实结构来自 /api/brokers, 这里只放 resolveFee 会读的四个字段。
+// 资金账户固件。真实结构来自 /api/brokers: 一行 = 一个账户, fee_rate 只是旧 fees 的改名,
+// 内容仍是费率档数组, 一档用 applies_to 覆盖多个资产小类。
 const BROKERS = [
-  { name: '招商证券', is_default: true, stock_rate: 0.00025, stock_min: 5, etf_rate: 0.0001, etf_min: 0.1 },
-  { name: '银河证券', is_default: false, stock_rate: 0.00025, stock_min: 5, etf_rate: 0.0002, etf_min: 5 },
+  { name: '招商证券', broker_name: '招商证券',
+    fee_rate: [
+      { key: 'cn_stock', applies_to: ['a_comm_stock'],
+        commission: 0.025, commission_unit: '%', commission_min: 5 },
+      { key: 'cn_fund', applies_to: ['cn_etf_fund', 'cn_lof_fund', 'cn_reits_fund'],
+        commission: 0.01, commission_unit: '%', commission_min: 0.1 },
+    ] },
+  { name: '银河证券', broker_name: '银河证券',
+    fee_rate: [
+      { key: 'cn_stock', applies_to: ['a_comm_stock'],
+        commission: 0.025, commission_unit: '%', commission_min: 5 },
+      { key: 'cn_fund', applies_to: ['cn_etf_fund', 'cn_lof_fund', 'cn_reits_fund'],
+        commission: 0.02, commission_unit: '%', commission_min: 5 },
+    ] },
 ]
 
-describe('resolveFee — 挑哪一档费率', () => {
-  it('按名字命中指定券商', () => {
-    expect(resolveFee(BROKERS, '银河证券', 'stock')).toEqual({ rate: 0.00025, min: 5 })
-  })
+// 券商设置表单: 按分类出基础档 + 资产小类全量, 字段名/币种按档位切换
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { FeeTypeSelect, FeeItemEditor } from '../components/account/BrokerSection'
 
-  it('kind=etf 走 ETF 那一档, 不是股票那一档', () => {
-    // 招商 ETF 最低 0.1 元 vs 股票最低 5 元 —— 拿错档位会让一笔小额 ETF 贵 50 倍
-    expect(resolveFee(BROKERS, '招商证券', 'etf')).toEqual({ rate: 0.0001, min: 0.1 })
-    expect(resolveFee(BROKERS, '招商证券', 'stock')).toEqual({ rate: 0.00025, min: 5 })
-  })
+const CLASSES = [
+  { sub_assets_type: 'a_comm_stock', sub_assets_type_name: 'A股', assets_class: 'stock',
+    assets_class_name: '股票', currency: 'CNY', valuation_type: 'quote' },
+  { sub_assets_type: 'cn_etf_fund', sub_assets_type_name: '中国ETF', assets_class: 'fund',
+    assets_class_name: '基金', currency: 'CNY', valuation_type: 'quote' },
+  { sub_assets_type: 'cn_tran_bond', sub_assets_type_name: '可转债', assets_class: 'fix-income',
+    assets_class_name: '固定收益', currency: 'CNY', valuation_type: 'quote' },
+  { sub_assets_type: 'hk_comm_stock', sub_assets_type_name: '港股', assets_class: 'stock',
+    assets_class_name: '股票', currency: 'HKD', valuation_type: 'quote' },
+  { sub_assets_type: 'cn_options', sub_assets_type_name: '国内期权', assets_class: 'derivatives',
+    assets_class_name: '衍生品', main_assets_type: 'options', currency: 'CNY', valuation_type: 'quote' },
+  { sub_assets_type: 'hk_options', sub_assets_type_name: '香港期权', assets_class: 'derivatives',
+    assets_class_name: '衍生品', main_assets_type: 'options', currency: 'HKD', valuation_type: 'quote' },
+  { sub_assets_type: 'cn_wealth', sub_assets_type_name: '中国理财', assets_class: 'fix-income',
+    assets_class_name: '固定收益', currency: 'CNY', valuation_type: 'nav' },
+]
+const selectOf = (category) => renderToStaticMarkup(createElement(FeeTypeSelect,
+  { value: '', onChange: () => {}, classes: CLASSES, category, className: '' }))
+const editorOf = (key, category) => renderToStaticMarkup(createElement(FeeItemEditor,
+  { fee: { key }, classes: CLASSES, category, onChange: () => {}, onRemove: () => {}, inp: 'inp' }))
 
-  it('名字给了但券商表里没有 → 回退内置兜底(万2.5+5元)', () => {
-    expect(resolveFee(BROKERS, '不存在证券', 'stock')).toEqual({ rate: 0.00025, min: 5 })
+describe('费率档下拉 — 按券商分类', () => {
+  it('cn_broker 显示国内券商基础档, 不显示期货/全球档, 且含全部资产小类', () => {
+    const html = selectOf('cn_broker')
+    expect(html).toContain('国内券商基础费率')
+    expect(html).toContain('>A股</option>')
+    expect(html).toContain('>沪港通</option>')
+    expect(html).not.toContain('国内期货基础费率')
+    expect(html).not.toContain('全球基础费率')
+    expect(html).toContain('按资产分类 · 股票')
+    expect(html).not.toContain('中国理财')
+    expect(html).not.toMatch(/CNY|HKD|USD|USDT/)
   })
-
-  it('没给名字 → 内置兜底', () => {
-    expect(resolveFee(BROKERS, null, 'stock')).toEqual({ rate: 0.00025, min: 5 })
-  })
-
-  it('没有默认券商 → 内置兜底', () => {
-    const noDefault = BROKERS.map(b => ({ ...b, is_default: false }))
-    expect(resolveFee(noDefault, null, 'stock')).toEqual({ rate: 0.00025, min: 5 })
-  })
-
-  it('券商表为空/未加载 → 内置兜底 万2.5 + 5 元', () => {
-    // 页面刚打开、/api/brokers 还没回来时走这条。给 0 费率会让预览显示"不要钱"
-    expect(resolveFee([], null, 'stock')).toEqual({ rate: 0.00025, min: 5 })
-    expect(resolveFee(null, null, 'stock')).toEqual({ rate: 0.00025, min: 5 })
+  it('cn_future / global_broker 各显示对应基础档', () => {
+    const fut = selectOf('cn_future')
+    expect(fut).toContain('国内期货基础费率')
+    expect(fut).toContain('>中国期货期权</option>')
+    expect(fut).not.toContain('国内券商基础费率')
+    const global = selectOf('global_broker')
+    expect(global).toContain('全球基础费率')
+    expect(global).toContain('>港股期权</option>')
+    expect(global).toContain('>美股期权</option>')
+    expect(global).not.toContain('国内券商基础费率')
+    expect(global).not.toContain('国内期货基础费率')
   })
 })
 
-describe('estimateFee — 佣金取 max(按比例, 最低)', () => {
-  it('大额按比例收', () => {
-    // 10 万 × 万2.5 = 25 元 > 最低 5 元
-    expect(estimateFee(100000, BROKERS, '银河证券', 'stock')).toBeCloseTo(25, 6)
+describe('费率编辑字段', () => {
+  it('A股: 沪深佣金/北交所佣金各带单位, 最低佣金', () => {
+    const html = editorOf('cn_stock', 'cn_broker')
+    expect(html).toContain('沪深佣金')
+    expect(html).toContain('北交所佣金')
+    expect(html).toContain('最低佣金')
+    expect(html).toContain('单位')
   })
-
-  it('小额触底到最低佣金', () => {
-    // 1000 × 万2.5 = 0.25 元 → 收 5 元。这条是"最低 5 元"的全部意义所在
-    expect(estimateFee(1000, BROKERS, '银河证券', 'stock')).toBe(5)
+  it('中国期货: 标准费率加成, 单位含元', () => {
+    const html = editorOf('cn_futures', 'cn_future')
+    expect(html).toContain('标准费率加成')
+    expect(html).toContain('value="元"')
+    expect(html).not.toContain('期货手续费')
   })
-
-  it('恰好等于门槛的那一笔不多收', () => {
-    // 20000 × 万2.5 = 5.00, 与最低持平
-    expect(estimateFee(20000, BROKERS, '银河证券', 'stock')).toBeCloseTo(5, 6)
-    // 再多一块钱就按比例走了
-    expect(estimateFee(20001, BROKERS, '银河证券', 'stock')).toBeGreaterThan(5)
+  it('全球券商: 平台使用费', () => {
+    expect(editorOf('hk_comm_stock', 'global_broker')).toContain('平台使用费')
   })
-
-  it('场内 ETF 的低门槛不会被股票的 5 元顶掉', () => {
-    // 招商 ETF: 1000 × 万1 = 0.1 元, 正好等于 etf_min
-    expect(estimateFee(1000, BROKERS, '招商证券', 'etf')).toBeCloseTo(0.1, 6)
-    // 同一笔钱走股票档会被顶到 5 元 —— 两者必须不同, 否则说明 kind 没生效
-    expect(estimateFee(1000, BROKERS, '招商证券', 'stock')).toBe(5)
+  it('ETF期权/期货期权徽标都有币种', () => {
+    expect(editorOf('cn_etf_option', 'cn_broker')).toContain('CNY')
+    expect(editorOf('cn_future_option', 'cn_future')).toContain('CNY')
   })
+})
 
-  it('金额缺失当 0 算, 但仍收最低佣金', () => {
-    // amount ?? 0 之后 max(0, min) = min。不是 0 —— 券商不会因为你填空就免费
-    expect(estimateFee(null, BROKERS, '招商证券', 'stock')).toBe(5)
-    expect(estimateFee(undefined, BROKERS, '招商证券', 'stock')).toBe(5)
-    expect(estimateFee(0, BROKERS, '招商证券', 'stock')).toBe(5)
+describe('brokersOfType — 账户覆盖范围只看费率档', () => {
+  it('同一账户覆盖 A股/基金, 不再靠账户钉住的小类筛选', () => {
+    const accounts = BROKERS.slice(0, 1)
+    expect(brokersOfType(accounts, 'A').map(b => b.name)).toEqual(['招商证券'])
+    expect(brokersOfType(accounts, 'FUND').map(b => b.name)).toEqual(['招商证券'])
+    expect(brokersOfType(accounts, 'OPT')).toEqual([])
+  })
+})
+
+describe('__margin__ 保留档 — 融资利率不参与交易费率', () => {
+  const marginAccounts = [{
+    name: '招商证券 · 两融', broker_name: '招商证券', account_kind: 'margin',
+    fee_rate: [
+      { key: 'cn_stock', applies_to: ['a_comm_stock'],
+        commission: 0.03, commission_unit: '%', commission_min: 5 },
+      { key: '__margin__', applies_to: [], margin_rate: 0.05 },
+    ],
+  }]
+
+  it('融资档不会让账户被误判为可交易期权', () => {
+    expect(brokersOfType(marginAccounts, 'A').map(b => b.name)).toEqual(['招商证券 · 两融'])
+    expect(brokersOfType(marginAccounts, 'OPT')).toEqual([])
   })
 })

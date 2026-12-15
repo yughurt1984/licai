@@ -1,0 +1,36 @@
+api/ledger_routes.py:180:    if side not in ("BUY", "SELL", "OPEN", "CLOSE"):
+api/ledger_routes.py:182:            side = "CLOSE"
+api/ledger_routes.py:184:            side = "SELL"
+api/ledger_routes.py:186:            side = "BUY"
+api/ledger_routes.py:188:        side = "CLOSE" if side in ("SELL", "CLOSE") else "OPEN"
+api/portfolio_routes.py:103:    acq, red = {"BUY", "ADD", "BONUS"}, {"SELL", "REDUCE"}
+api/portfolio_routes.py:110:        elif t == "SPLIT":
+api/portfolio_routes.py:500:                    k = "sell" if at == "OPEN" else ("buy" if at == "CLOSE" else None)
+api/portfolio_routes.py:625:                   if (x.get("action_type") or "").upper() == "SPLIT" and split_ratio(x) > 0]
+api/portfolio_routes.py:1205:            if (a.get("action_type") or "") == "SPLIT" and _is_fx(c0) and split_ratio(a) > 0 \
+api/portfolio_routes.py:1216:            elif t0 == "SPLIT" and _is_fx(c0) and split_ratio(a) > 0:
+api/portfolio_routes.py:1423:                       broker: str = "", action: str = "BUY", trade_date: str = "", kind: str = ""):
+api/portfolio_routes.py:1577:        stock_code, "OPEN", data.cost_price, data.shares,
+api/portfolio_routes.py:1787:        if div_rate is not None and (a.get("action_type") or "").upper() == "DIVIDEND":
+api/portfolio_routes.py:1803:    is_open_close = (data.action_type or "").upper() in ("OPEN", "CLOSE")
+api/portfolio_routes.py:1825:    is_split = (data.action_type or "").upper() == "SPLIT"
+api/portfolio_routes.py:1867:    if old and (data.action_type or old.get("action_type") or "").upper() != "SPLIT":
+database.py:2428:                 e.get("action_id"), e.get("side") or "SELL",
+services/dividends.py:222:    acq, rel = ACQUIRE | {"OPEN"}, RELEASE | {"CLOSE"}
+services/dividends.py:265:        if (a.get("action_type") or "").upper() != "DIVIDEND":
+services/dividends.py:342:                code, "DIVIDEND", ps, sh,
+services/feishu_notify.py:88:    is_buy = "BUY" in alert_type
+services/portfolio_curve.py:34:ACQUIRE_BASE = ("BUY", "ADD", "DEPOSIT")
+services/portfolio_curve.py:35:RELEASE_BASE = ("REDEEM", "SELL", "REDUCE", "WITHDRAW")
+services/portfolio_curve.py:73:        if t == "SPLIT" and split_ratio(a) > 0:
+services/position_ledger.py:30:ACQUIRE = {"BUY", "ADD", "BONUS"}     # 买入 / 加仓 / 送股转增 (BONUS price=0 amount=0 只加 shares)
+services/position_ledger.py:31:RELEASE = {"SELL", "REDUCE"}          # 卖出 / 减仓
+services/position_ledger.py:32:INCOME  = {"DIVIDEND"}                # 现金分红 → realized_pnl (不动 lot, 不动 cost_price)
+services/position_ledger.py:33:SPLIT   = "SPLIT"                     # 拆股/合股: 比例见 split_ratio
+services/position_ledger.py:229:        remap = {"OPEN": "BUY", "CLOSE": "SELL"}
+services/position_ledger.py:521:    _STOCK_FEE_TYPE = {"OPEN": "SELL", "CLOSE": "BUY"}
+services/position_ledger.py:536:                rate = prod.get("open_fee_rate") if (a.get("action_type") or "OPEN") == "OPEN" \
+services/today_pnl.py:27:BUY_ACTS = {"BUY", "ADD"}
+services/today_pnl.py:28:SELL_ACTS = {"SELL", "REDUCE", "REDEEM"}
+services/today_pnl.py:75:        if act == "SPLIT":
+services/today_pnl.py:175:                    or str(a.get("action_type") or "").upper() not in ("OPEN", "ADD", "BUY")

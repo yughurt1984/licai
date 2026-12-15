@@ -3,6 +3,7 @@ import { fetchJSON } from '../hooks/useApi'
 import { setPrefs, usePrefs } from '../prefs'
 import { WECHAT_HINT } from './wechatHint'
 import BrokerSection from './account/BrokerSection'
+import { compressImage } from '../helpers'
 
 /**
  * 账户中心(替代原「个人中心」): 左侧节导航(账户/显示设置/券商设置) + 右侧内容,
@@ -30,32 +31,36 @@ export default function AccountPage({ user, avatarUrl, onUserChange, onAvatarCha
   const [section, setSection] = useState('account')
 
   return (
-    <div className="max-w-[1060px] mx-auto px-2 md:px-4 py-4 flex gap-5 items-start">
-      {/* 左节导航: 参考图窄栏, 选中 = accent 左条 + 浅底 */}
-      <nav className="w-40 shrink-0 rounded-xl border border-border bg-surface/60 p-2 space-y-1 sticky top-[76px]">
-        {SECTIONS.map(s => {
-          const on = section === s.key
-          return (
-            <button key={s.key} onClick={() => setSection(s.key)}
-              className={`w-full flex items-center gap-2.5 px-3 h-10 rounded-lg text-left text-[0.9286rem] transition-colors cursor-pointer
-                ${on ? 'bg-accent/12 text-accent font-medium' : 'text-text-dim hover:text-text hover:bg-surface-3/60'}`}>
-              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" className="shrink-0">
-                {s.icon}
-              </svg>
-              {s.label}
-            </button>
-          )
-        })}
-      </nav>
+    <div className="max-w-[1440px] mx-auto px-2 md:px-4 py-3 md:py-4">
+      {/* 左右一体的设置卡: 左节导航列与右内容区共用一张圆角卡, 只用竖分隔线分栏
+          (参考站样式 —— 原来两块各自是独立框, 视觉上是两个浮岛)。min-h 让内容少的
+          节(账户/显示设置)也撑出整卡的体量, 左列随卡通高。 */}
+      <div className="rounded-xl border border-border bg-surface/60 overflow-hidden flex items-stretch min-h-[560px]">
+        <nav className="w-44 shrink-0 border-r border-border bg-surface-2/50 p-2.5 space-y-1">
+          {SECTIONS.map(s => {
+            const on = section === s.key
+            return (
+              <button key={s.key} onClick={() => setSection(s.key)}
+                className={`w-full flex items-center gap-2.5 px-3 h-10 rounded-lg text-left text-[0.9286rem] transition-colors cursor-pointer
+                  ${on ? 'bg-accent/12 text-accent font-medium' : 'text-text-dim hover:text-text hover:bg-surface-3/60'}`}>
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                  strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" className="shrink-0">
+                  {s.icon}
+                </svg>
+                {s.label}
+              </button>
+            )
+          })}
+        </nav>
 
-      <div className="flex-1 min-w-0">
-        {section === 'account' && (
-          <AccountTab user={user} avatarUrl={avatarUrl} onUserChange={onUserChange}
-            onAvatarChange={onAvatarChange} onLogout={onLogout} />
-        )}
-        {section === 'display' && <DisplayTab />}
-        {section === 'broker' && <BrokerTab />}
+        <div className="flex-1 min-w-0 px-4 md:px-8 py-4 md:py-6">
+          {section === 'account' && (
+            <AccountTab user={user} avatarUrl={avatarUrl} onUserChange={onUserChange}
+              onAvatarChange={onAvatarChange} onLogout={onLogout} />
+          )}
+          {section === 'display' && <DisplayTab />}
+          {section === 'broker' && <BrokerTab />}
+        </div>
       </div>
     </div>
   )
@@ -150,6 +155,8 @@ function AccountTab({ user, avatarUrl, onUserChange, onAvatarChange, onLogout })
         </p>
       )}
 
+      {/* 头像 + 资料行组: 卡变宽后行组收在参考图的 ~820px 带内并居中, 头像居中于其上 */}
+      <div className="max-w-[820px] mx-auto space-y-4">
       {/* 头像: 居中大圆 + 铅笔角标(点击上传), 无头像时首字圆标 */}
       <div className="flex justify-center py-2">
         <button onClick={pickAvatar} title="更换头像"
@@ -254,6 +261,7 @@ function AccountTab({ user, avatarUrl, onUserChange, onAvatarChange, onLogout })
           {chevron}
         </button>
       )}
+      </div>
 
       {bindOpen && (
         <BindEmailModal
@@ -268,29 +276,6 @@ function AccountTab({ user, avatarUrl, onUserChange, onAvatarChange, onLogout })
       )}
     </div>
   )
-}
-
-/* 图片压缩: 最长边 maxDim, JPEG 质量 0.85。File → data URL */
-function compressImage(file, maxDim = 256) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onerror = () => reject(new Error('读取文件失败'))
-    reader.onload = () => {
-      const img = new Image()
-      img.onerror = () => reject(new Error('图片解析失败'))
-      img.onload = () => {
-        const scale = Math.min(1, maxDim / Math.max(img.width, img.height))
-        const w = Math.max(1, Math.round(img.width * scale))
-        const h = Math.max(1, Math.round(img.height * scale))
-        const canvas = document.createElement('canvas')
-        canvas.width = w; canvas.height = h
-        canvas.getContext('2d').drawImage(img, 0, 0, w, h)
-        resolve(canvas.toDataURL('image/jpeg', 0.85))
-      }
-      img.src = reader.result
-    }
-    reader.readAsDataURL(file)
-  })
 }
 
 function fmtDateTime(s) {
@@ -659,13 +644,6 @@ function LangCard({ title, sub, on = false, disabled = false }) {
 /* ══════════════════ 券商设置 ══════════════════ */
 
 function BrokerTab() {
-  return (
-    <div className="space-y-4 fade-up">
-      <div>
-        <h2 className="text-[1.2857rem] font-semibold text-text-bright m-0">券商设置</h2>
-        <p className="text-[0.8571rem] text-text-dim m-0 mt-1">券商费率档案, 供持仓/流水的手续费估算取用</p>
-      </div>
-      <BrokerSection />
-    </div>
-  )
+  // 标题与「+ 新增券商」都在 BrokerSection 的卡头一行(不再两层标题)
+  return <BrokerSection />
 }

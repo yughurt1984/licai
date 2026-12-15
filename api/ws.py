@@ -155,6 +155,7 @@ async def backup_loop():
     pg_restore 精确还原)。找不到 pg_dump 就记日志跳过 —— 备份缺一天不该连累行情。
     """
     global _backup_done_date
+    import os
     import subprocess
     import shutil as _shutil
     from datetime import datetime, timezone, timedelta

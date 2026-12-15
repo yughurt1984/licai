@@ -22,6 +22,8 @@ from datetime import datetime, timezone, timedelta
 
 import asyncpg
 
+from db import _decode_num, _encode_num
+
 
 _pool: asyncpg.Pool | None = None
 
@@ -48,12 +50,21 @@ def _parse_quote_time(v) -> datetime | None:
     return None
 
 
+async def _init_conn(conn: asyncpg.Connection):
+    """直连池也要注册 NUMERIC codec: 否则 quote_latest 改成 NUMERIC 后
+    asyncpg 默认返回 Decimal, 下游(dict/JSON)会拿到非 float 值。
+    date/timestamp 不在这里改: 直连池按 datetime 对象读写, 与 db.py 文本 codec 不同。"""
+    await conn.set_type_codec("numeric", schema="pg_catalog",
+                              encoder=_encode_num, decoder=_decode_num, format="text")
+
+
 async def get_pool() -> asyncpg.Pool:
     global _pool
     if _pool is None or getattr(_pool, "_closed", False):
         _pool = await asyncpg.create_pool(
             os.environ.get("PG_DSN", "postgresql://postgres:postgres@localhost:5432/allassets"), min_size=0, max_size=5,
             server_settings={"search_path": "market,public"},
+            init=_init_conn,
         )
     return _pool
 
@@ -127,7 +138,7 @@ async def save_quotes(rows: list[dict]) -> int:
 async def get_stored_quotes(codes: list[str]) -> dict[str, dict]:
     """读最后快照 → {code: store 形状 row(含 fetched_at)}。
 
-    数值列 NUMERIC 由数据库层(方案 A)统一转 float, 这里原样返回 Decimal/数值。
+    数值列 NUMERIC 由直连池的 codec 统一转成 float, 这里原样返回。
     """
     if not codes:
         return {}

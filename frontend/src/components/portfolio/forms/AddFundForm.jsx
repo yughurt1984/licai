@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
-import { brokersOfType, estimateFee, isOnchainEtf, isOnchainFundKind } from '../../../helpers'
+import { brokersOfType, isOnchainEtf, isOnchainFundKind } from '../../../helpers'
 import { fetchJSON } from '../../../hooks/useApi'
 import Tooltip from '../../Tooltip'
-import { BROKER_COMMISSION_MIN, BROKER_COMMISSION_RATE, KEY_TO_ASSET_TYPE } from '../constants'
+import { KEY_TO_ASSET_TYPE } from '../constants'
 import { currencySymbol } from '../helpers'
 import { AssetClassPicker, useAssetClass } from './AssetClassPicker'
 
@@ -88,7 +88,7 @@ export function AddFundForm({ sub, typeKey, onDone, onCancel, brokers = [] }) {
   const canShort = !fundIsCN && !isOtcFund
   // 市场切到中国/场外时, 若当前选了空头则回落多头(避免残留 SHORT 状态)
   useEffect(() => {
-    if (!canShort && direction === 'SHORT') setDirection('LONG')
+    if (!canShort && direction === 'SHORT') setDirection('LONG') // eslint-disable-line react-hooks/set-state-in-effect
   }, [canShort, direction])
 
   // 申购口径自动计算(外扣法): 净申购金额/手续费 由 申购金额+费率; 确认份额 还需申购净值
@@ -99,24 +99,32 @@ export function AddFundForm({ sub, typeKey, onDone, onCancel, brokers = [] }) {
   const navPx = parseFloat(unitPrice) || 0
   const confShares = (netAmount != null && navPx > 0) ? netAmount / navPx : null
 
-  // 场内基金按股买: 自动估算手续费 (券商费率; 场外的手续费走申购公式, 不用费率估算)
+  // 场内基金按股买: 手续费统一走后端 /fee-estimate (券商档案费率); 场外走申购外扣法
   useEffect(() => {
-    if (!isInlineFund || fundKind === 'mm' || feeTouched) return   // 场内货基无交易佣金, 不自动估算手续费
+    if (!isInlineFund || fundKind === 'mm' || feeTouched || !code) return
     const s = parseFloat(shares); const u = parseFloat(unitPrice)
-    if (s > 0 && u > 0) {
-      const est = estimateFee(s * u, brokers, selectedBroker, 'etf', assetType)
-      setFee(est.toFixed(2))
-    }
-  }, [shares, unitPrice, feeTouched, isInlineFund, brokers, selectedBroker])
+    if (!(s > 0 && u > 0)) return undefined
+    let alive = true
+    const timer = setTimeout(async () => {
+      try {
+        const q = await fetchJSON(
+          `/api/portfolio/fee-estimate?stock_code=${encodeURIComponent(code)}`
+          + `&price=${u}&shares=${s}&broker=${encodeURIComponent(selectedBroker || '')}`
+          + `&action=BUY&trade_date=${tradeDate}&kind=etf`)
+        if (alive && q?.fee != null) setFee(Number(q.fee).toFixed(2))
+      } catch { /* 后端暂不可用时留空, 由后端自动补算 */ }
+    }, 300)
+    return () => { alive = false; clearTimeout(timer) }
+  }, [code, shares, unitPrice, feeTouched, isInlineFund, fundKind, selectedBroker, tradeDate])
 
   // 场内基金按股买: 累计投入 = 单价 × 份额 + 手续费 (用户没手填时自动; 场外的申购金额是用户直接输入)
   useEffect(() => {
     if (!isInlineFund || costTouched) return
     const s = parseFloat(shares); const u = parseFloat(unitPrice); const f = parseFloat(fee) || 0
     if (s > 0 && u > 0) {
-      setCost((s * u + f).toFixed(2))
+      setCost((s * u + f).toFixed(2)) // eslint-disable-line react-hooks/set-state-in-effect
     }
-  }, [shares, unitPrice, fee, costTouched])
+  }, [shares, unitPrice, fee, costTouched, isInlineFund])
 
   // 基金代码自动查名: 防抖后查 /api/market/symbol-name 两级链(① ledger.symbol_dict 底表,
   // 纯本地零联网; ② 底表没有 → instruments 源, 命中后端自动登记底稿)。触发门槛**完整码位**:
@@ -347,7 +355,7 @@ export function AddFundForm({ sub, typeKey, onDone, onCancel, brokers = [] }) {
                 <div className="leading-relaxed">
                   <div className="text-text-bright font-semibold mb-0.5">手续费 (单笔)</div>
                   <div className="text-text-dim text-[0.75rem]">
-                    场内基金: 默认按 config.commission_rate (万 {(BROKER_COMMISSION_RATE * 10000).toFixed(2)}) + 最低 ¥{BROKER_COMMISSION_MIN}
+                    场内基金: 按所选券商档案里的费率档自动计算, 留空由后端补算
                   </div>
                 </div>
               }>

@@ -208,15 +208,17 @@ async def _name_of(thscode: str) -> str:
                 return row["name"]
             # 期权拼码: 用品种行(按 ticker/code=MO)的中文名拼完整合约名。
             # 同一品种码可能在多交易所各有品种行(MO.DCE 豆粕期权 / MO.CFE 中证1000期权),
-            # 按合约后缀优先匹配, 避免张冠李戴。
+            # suffix 已取消: 合约后缀先换算 exchange_mic, 再按 mic 优先匹配。
             if parts:
                 variety, _, _, _ = parts
                 _exch = thscode.upper().partition(".")[2]
+                from services.exchange_map import suffix_to_mic
+                mic = await suffix_to_mic(_exch)
                 cur = await db.execute(
                     "SELECT name FROM symbol_dict "
                     "WHERE UPPER(ticker) = ? OR UPPER(code) = ? "
-                    "ORDER BY (UPPER(COALESCE(suffix,'')) = ?) DESC LIMIT 1",
-                    (variety, variety, _exch))
+                    "ORDER BY (UPPER(COALESCE(exchange_mic,'')) = ?) DESC LIMIT 1",
+                    (variety, variety, mic or ""))
                 vrow = await cur.fetchone()
         finally:
             await db.close()

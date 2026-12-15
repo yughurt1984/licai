@@ -1,7 +1,7 @@
 """exchange 表查询缓存 + 按 mic 现算各数据源市场码(方案B: 单一真相, 不落 symbol_dict)。
 
 设计: symbol_dict 只存 exchange_mic(外链 exchange.mic); 各源对交易所使用的市场码
-(suffix_ths / suffix_futu / ... / suffix_ninjas, 也可能命名为 ths_suffix 等)只在
+(suffix_comm / suffix_ths / suffix_futu / ... / suffix_ninjas, 也可能命名为 ths_suffix 等)只在
 exchange 表里维护一份。查询时按 mic 从内存缓存取对应源的码, 零 JOIN、零漂移。缓存 300s
 刷新, 与 market_routes._suffix_cache 同套路。
 """
@@ -11,7 +11,7 @@ from typing import Optional
 from database import get_db
 
 # 已知数据源名(用于 resolve_source_code 的合法性校验)
-VALID_SOURCES = frozenset({"ths", "futu", "yhfinance", "eodhd", "massive", "ninjas", "yhf"})
+VALID_SOURCES = frozenset({"comm", "ths", "futu", "yhfinance", "eodhd", "massive", "ninjas", "yhf"})
 
 _cache = {"data": {}, "ts": 0.0, "ttl": 300.0}
 
@@ -52,7 +52,7 @@ async def _load() -> dict:
 async def resolve_source_code(mic: Optional[str], source: str) -> Optional[str]:
     """返回某交易所(mic)在指定数据源下的市场码; 无映射/未配置/源名非法 → None。
 
-    source(ths/futu/...) 按列名子串匹配, 兼容 suffix_ths 与 ths_suffix 两种命名。
+    source(comm/ths/futu/...) 按列名子串匹配, 兼容 suffix_comm/suffix_ths 与 ths_suffix 等命名。
     同名专属列优先: "yhf" 同时是 yhf_suffix 与 suffix_yhfinance(yfapi 与 Yahoo 同一套
     symbol 口径, yhf_suffix 没配时自动回落 yhfinance 列)的子串 —— 两列都配了时,
     源专属列(yhf_suffix)赢, 不靠列顺序碰运气。"""
@@ -71,20 +71,20 @@ async def resolve_source_code(mic: Optional[str], source: str) -> Optional[str]:
     return None
 
 
-# 市场段位(symbol_dict.suffix 口径: SH/SZ/HK/BJ) → exchange.mic(唯一确定, 不歧义)。
+# 市场段位(标准码点号后段: SH/SZ/HK/BJ) → exchange.mic(唯一确定, 不歧义)。
 _SUFFIX_TO_MIC = {
     "SH": "XSHG", "SZ": "XSHE", "HK": "XHKG", "BJ": "BJSE", "JP": "XTKS",
 }
 
 
 async def suffix_to_mic(suffix: Optional[str]) -> Optional[str]:
-    """symbol_dict.suffix(市场段位 / 期货后缀) → exchange.mic。
+    """市场段位(标准码后缀 / 期货后缀) → exchange.mic。
 
     口径:
       - 权益市场(SH/SZ/HK/BJ)走显式 _SUFFIX_TO_MIC(唯一确定, 不歧义);
-      - 其它后缀(期货 SHF/CFE/CZC/DCE/GFE/INE 等 = 交易所码)在 exchange 表按任一
-        suffix 列反查, 仅当**唯一**命中一行才返回 mic, 否则 None(歧义, 如 US 美股
-        横跨 NASDAQ/NYSE 多家 → 不唯一);
+      - 其它后缀(期货 SHF/CFE/CZC/DCE/GFE/INE 等 = 交易所码)在 exchange 表反查
+        suffix 列, suffix_ths 命中优先于 suffix_comm(避免 CFE 同时命中 CFFEX/XCBF),
+        同优先级仅当唯一命中一行才返回 mic;
       - 写入值必校验存在于 exchange.mic, 不触发外键、不写脏 mic。
     """
     if not suffix:
@@ -96,15 +96,23 @@ async def suffix_to_mic(suffix: Optional[str]) -> Optional[str]:
         return mic if mic in data else None
     if s == "US":                      # 美股是跨所市场段位, 不唯一 → 留空(用户既定口径)
         return None
-    # 期货等: 后缀本身是交易所码, 反查 exchange 表(任一 suffix 列匹配), 唯一命中才取
+    # 期货等: 后缀本身是交易所码。ths 列优先, 再 comm, 再其它 suffix 列;
+    # 同一优先级多所命中则视为歧义(如同花顺 CFE 只能是 CFFEX, 不能被 Cboe 的 comm=CFE 抢走)。
+    priority = {"suffix_ths": 0, "ths_suffix": 0, "suffix_comm": 1, "comm_suffix": 1}
     data = await _load()
-    hits = set()
+    hits: dict[int, set] = {}
     for mic_key, row in data.items():
+        best = None
         for col, v in row.items():
             if v and str(v).strip().upper() == s:
-                hits.add(mic_key)
-                break
-    return next(iter(hits)) if len(hits) == 1 else None
+                p = priority.get(str(col).lower(), 2)
+                best = p if best is None else min(best, p)
+        if best is not None:
+            hits.setdefault(best, set()).add(mic_key)
+    if not hits:
+        return None
+    best = min(hits)
+    return next(iter(hits[best])) if len(hits[best]) == 1 else None
 
 
 async def active_instrument_sources() -> set:

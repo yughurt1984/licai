@@ -1,4 +1,28 @@
+import * as React from 'react'
 import { isDerivSub } from './components/portfolio/constants'
+
+// 全局错误边界: 渲染崩溃时把堆栈画在页面上(而不是整页白屏)。
+// 生产/开发都生效 —— 白屏排查的成本远高于多几行兜底代码。
+class _ErrBoundary extends React.Component {
+  state = { err: null }
+  static getDerivedStateFromError(err) { return { err } }
+  render() {
+    if (this.state.err) {
+      const stack = String((this.state.err && this.state.err.stack) || this.state.err)
+      return (
+        <div className="min-h-screen bg-bg p-4">
+          <pre className="whitespace-pre-wrap text-[12px] text-bear bg-surface border border-bear/40 rounded-lg p-3"
+            style={{ fontFamily: 'ui-monospace, monospace' }}>{stack}</pre>
+          <button onClick={() => { this.setState({ err: null }); try { window.location.hash = 'portfolio' } catch {} }}
+            className="mt-2 px-3 py-1.5 rounded-md border border-border text-text-dim text-[12px] cursor-pointer">
+            重试
+          </button>
+        </div>
+      )
+    }
+    return this.props.children
+  }
+}
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useWebSocket } from './hooks/useWebSocket'
 import { api, fetchJSON, AUTH_EVENT } from './hooks/useApi'
@@ -106,6 +130,7 @@ function SoonBanner() {
 
 export default function App() {
   const [holdings, setHoldings] = useState([])
+  const [portfolioLoading, setPortfolioLoading] = useState(true)
   // 顶栏三市场状态: {A, HK, US} 各自 'open'(交易中) / 'closed'(已收盘) / 'rest'(休息)
   const [marketStatus, setMarketStatus] = useState({ A: 'closed', HK: 'closed', US: 'closed' })
   const [editTarget, setEditTarget] = useState(null)
@@ -173,9 +198,16 @@ export default function App() {
   const quotesRef = useRef({})
 
   const loadPortfolio = useCallback(async () => {
-    try { setHoldings(await api.getPortfolio()) } catch {}
+    setPortfolioLoading(true)
+    try { setHoldings(await api.getPortfolio() || []) }
+    catch { setHoldings([]) }
+    finally { setPortfolioLoading(false) }
   }, [])
-  useEffect(() => { loadPortfolio() }, [loadPortfolio])
+  useEffect(() => {
+    if (user === undefined) return
+    if (!user) { setHoldings([]); setPortfolioLoading(false); return }
+    loadPortfolio()
+  }, [user, loadPortfolio])
 
   // 手动刷新(顶栏「刷新」按钮): 后端联网抓最新行情 → 落 PG(market.quote_latest),
   // 然后重拉持仓展示库里的新价。纯 PG 模式(quote_auto_fetch=false)下这是行情更新的唯一入口。
@@ -303,6 +335,7 @@ export default function App() {
       <div className={`${PAD} space-y-3 md:space-y-4`}>
         <UnifiedPortfolio
           holdings={holdings}
+          loading={portfolioLoading}
           onEdit={setEditTarget}
           onHistory={setHistoryTarget}
           onAdd={handleHoldingChange}
@@ -406,16 +439,15 @@ export default function App() {
     ),
 
     // 设置 = 原账户中心(资料/显示/券商)。旧的系统设置页已下线, 顶栏齿轮与头像都指到这里。
+    // 宽度与分栏由 AccountPage 自己管(1440px 一体卡)。
     settings: () => (
-      <div className="max-w-[1060px] mx-auto w-full">
-        <AccountPage
-          user={user}
-          avatarUrl={avatarUrl}
-          onUserChange={setUser}
-          onAvatarChange={setAvatarUrl}
-          onLogout={handleLogout}
-        />
-      </div>
+      <AccountPage
+        user={user}
+        avatarUrl={avatarUrl}
+        onUserChange={setUser}
+        onAvatarChange={setAvatarUrl}
+        onLogout={handleLogout}
+      />
     ),
   }
 
@@ -429,6 +461,7 @@ export default function App() {
   }
 
   return (
+    <_ErrBoundary>
     <div className="h-screen flex flex-col overflow-hidden">
       <Header
         marketStatus={marketStatus}
@@ -485,5 +518,6 @@ export default function App() {
       <GlobalStockModal />
       <PlanToast />
     </div>
+    </_ErrBoundary>
   )
 }

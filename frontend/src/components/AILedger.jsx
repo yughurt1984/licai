@@ -72,6 +72,12 @@ export default function AILedger({ onMutated }) {
   }, [])
   useEffect(() => { refresh() }, [refresh])
   useEffect(() => { loadBrokers().then(setBrokers).catch(() => {}) }, [])
+  // 券商档案变了(AI记账页挂载期间在别处改的)立即重拉, 券商下拉不再停在旧名单
+  useEffect(() => {
+    const onChange = () => { loadBrokers().then(setBrokers).catch(() => {}) }
+    window.addEventListener('licai:brokers-changed', onChange)
+    return () => window.removeEventListener('licai:brokers-changed', onChange)
+  }, [])
 
   const showToast = useCallback((msg) => {
     setToast(msg)

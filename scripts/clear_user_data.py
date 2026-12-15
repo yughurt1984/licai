@@ -24,7 +24,7 @@ _USER_TABLES = [
     "unwind_plans", "unwind_tranches", "custom_alerts", "alert_config",
     "cashflow_monthly", "morning_briefings", "portfolio_snapshots",
     "watchlist", "watchlist_group", "position_thesis", "thesis_revision",
-    "dca_schedules", "trade_plan", "brokers", "user_memory",
+    "dca_schedules", "trade_plan", "broker_accounts", "brokers", "user_memory",
     "ask_session", "ask_message", "ask_run", "prompt_rule",
 ]
 

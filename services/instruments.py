@@ -84,7 +84,7 @@ async def _tf_fetch(sub_assets_type: str, code: str) -> dict | None:
     }
 
 
-# 交易所原始码 → 市场段位(symbol_dict.suffix 口径): SEHK=港交所, 美所归 US
+# 交易所原始码 → 标准码段位(仅内部用于现算 exchange_mic): SEHK=港交所, 美所归 US
 _EXCHANGE_STD = {"SEHK": "HK", "NASDAQ": "US", "NYSE": "US", "AMEX": "US", "SSE": "SH", "SZSE": "SZ"}
 
 
@@ -139,7 +139,7 @@ async def _futu_basicinfo(futu_codes: list[str]) -> Optional[list[dict]]:
 
 
 async def _futu_fetch(sub_assets_type: str, code: str) -> dict | None:
-    """futu 静态信息(quote/stock-basicinfo): 标的元数据(市场由 code_suffix 决定)。
+    """futu 静态信息(quote/stock-basicinfo): 标的元数据(市场由标准码后缀决定)。
 
     code 为标准码(06186.HK / 7203.JP) → 请求换 futu 码(HK.06186 / JP.7203) → 字段映射落底稿。
     """

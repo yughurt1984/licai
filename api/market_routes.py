@@ -5,35 +5,12 @@ from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from services.market_data import normalize_stock_code, get_realtime_quotes
+from services.market_data import normalize_stock_code, get_realtime_quotes, suffix_of_sub
 
 router = APIRouter(prefix="/api/market", tags=["market"])
 
 
-
-# ── 标准码拼接: assets_classify.code_suffix 驱动 ──────────────────────────
-# 小类 → 市场后缀(如 HK/US/JP/OF)从 DB 读取(60s 缓存)。
-# code_suffix = 'AUTO' 或 NULL → A股等码形推市场的小类, 走 normalize_stock_code 码形推断。
-_suffix_cache: dict = {"data": {}, "ts": 0.0}
-
-
-async def _get_code_suffixes() -> dict:
-    """{sub_assets_type: code_suffix} 从 assets_classify 读取, 60s 缓存。"""
-    import time as _t
-    if _suffix_cache["data"] and _t.time() - _suffix_cache["ts"] < 60:
-        return _suffix_cache["data"]
-    from database import get_db
-    db = await get_db()
-    try:
-        cur = await db.execute(
-            "SELECT sub_assets_type, code_suffix FROM assets_classify "
-            "WHERE code_suffix IS NOT NULL AND code_suffix <> ''")
-        data = {r[0]: r[1].strip().upper() for r in await cur.fetchall()}
-    except Exception:
-        data = {}
-    _suffix_cache["data"] = data
-    _suffix_cache["ts"] = _t.time()
-    return data
+# ── 标准码拼接: 小类 → 市场后缀由 services.market_data.suffix_of_sub 集中维护 ──
 
 
 def _build_standard_code(bare: str, suffix: str) -> str:
@@ -59,15 +36,9 @@ async def symbol_name(code: str = "", sub: str = ""):
     if not bare:
         return {"name": None, "code": None}
 
-    # ① 标准码: code_suffix 驱动(assets_classify.code_suffix → 市场后缀), 统一拼接
-    suffixes = await _get_code_suffixes()
-    suffix = suffixes.get(sub_name, "")
-    if suffix:
-        std = _build_standard_code(bare, suffix)
-    elif "otc" in sub_name:
-        std = bare + ".OF" if "." not in bare else bare.upper()   # OTC 基金 .OF 后缀(老数据/未配置 code_suffix)
-    else:
-        std = normalize_stock_code(bare)
+    # ① 标准码: 小类后缀(集中维护)拼码; A股等码形推市场的小类走 normalize_stock_code
+    suffix = suffix_of_sub(sub_name)
+    std = _build_standard_code(bare, suffix) if suffix else normalize_stock_code(bare)
     body = std.split(".")[0] if "." in std else std
 
     from database import get_db, save_symbol_dict
@@ -93,13 +64,13 @@ async def symbol_name(code: str = "", sub: str = ""):
                 "sources": [{"source": n, "status": st} for n, st in sources]}
     try:
         # 落库与响应同请求内 await(单行 upsert 毫秒级; create_task 跨响应会被循环关闭取消)
-        # exchange_mic: 由 suffix(市场段位)现算为 exchange.mic(受限 exchange 表, 不触发外键)
+        # symbol_dict 不再存 suffix: 源返回的段位只用于现算 exchange_mic(受限 exchange 表)
         from services.exchange_map import suffix_to_mic
         mic = await suffix_to_mic(row.get("suffix"))
         await save_symbol_dict([(
             row["code"], row["name"], row.get("ticker") or "", sub_name,
-            row.get("suffix") or "", row.get("trade_amount"), row.get("margin_rate"),
-            row.get("source"), None, None, mic)])   # 数据源统一写 data_source(第8元); 末元=exchange_mic
+            mic, row.get("trade_amount"), row.get("margin_rate"),
+            row.get("source"), None, None)])
     except Exception as e:
         print(f"[symbol-name] 底稿登记失败(不影响回显): {e}")
     return {"name": row["name"], "code": row["code"], "fetched": True,

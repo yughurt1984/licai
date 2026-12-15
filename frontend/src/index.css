@@ -168,14 +168,16 @@ body::after {
  * ======================================================== */
 
 /* UnifiedPortfolio: holdings table
-   方向列(名称·代码 与 市值之间): 期货/期权双向行、做空的股票行显示 多/空 徽标 */
+   方向列(名称·代码 与 市值之间): 期货/期权双向行、做空的股票行显示 多/空 徽标
+   列序: 名称 | 方向 | 市值 | 成本(md) | 浮动盈亏 | 已实现盈亏 | 今日 | 占比(md) | 操作
+   移动端隐藏成本/占比 → 7 列; 桌面 9 列。 */
 .licai-row {
   display: grid;
-  grid-template-columns: 26% 9% 17% 22% 12% 14%;
+  grid-template-columns: 23% 8% 14% 17% 15% 11% 12%;
 }
 @media (min-width: 768px) {
   .licai-row {
-    grid-template-columns: 21% 5% 9% 9% 13.5% 13.5% 12% 17%;
+    grid-template-columns: 19% 5% 8% 8% 12% 12% 11% 10% 15%;
   }
 }
 /* Cells visible only on desktop (cost / weight / days / type-info) */

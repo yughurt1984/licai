@@ -31,8 +31,9 @@ _LOCK = asyncio.Lock()
 # 与跑赢基准对照同一份可选基准(前端 chips 也用这组)
 SYMBOLS = ("sh000300", "sh000001", "sz399006", "sh000688", "hkHSI", "gb_inx", "gb_ixic")
 
-ACQUIRE_BASE = ("BUY", "ADD", "DEPOSIT")
-RELEASE_BASE = ("REDEEM", "SELL", "REDUCE", "WITHDRAW")
+ACQUIRE_BASE = ("OPEN", "BUY", "ADD", "DEPOSIT")    # OPEN 统一值; BUY/ADD 旧值兜底
+RELEASE_BASE = ("REDEEM", "CLOSE", "SELL", "REDUCE", "WITHDRAW")   # CLOSE 统一值; 其余旧值兜底
+_SPLIT_TYPES = ("SPLIT", "STOCK_SPLIT", "REVERSE_SPLIT")
 
 
 def _today_cst() -> str:
@@ -62,15 +63,20 @@ async def _collect_universe() -> dict:
     from database import get_position_actions
 
     stocks: dict[str, list] = {}
+    from services.ths_fuyao import is_thscode
     for a in await get_position_actions(limit=5000):
         code = a.get("stock_code") or ""
         t = (a.get("action_type") or "").upper()
         td = (a.get("trade_date") or "")[:10]
         if not code or not td:
             continue
+        # 期货/期权(thscode)与股票空头不进净值曲线: 它们的 OPEN/CLOSE 是开平仓,
+        # 没有逐日收盘价可比(保证金/空头口径, 与持仓市值无关)。
+        if is_thscode(code) or (a.get("direction") or "").upper() == "SHORT":
+            continue
         rec = {"date": td, "shares": 0.0, "cash": _flow_cash(a, etf=False), "type": t,
                "fx_rate": float(a.get("fx_rate") or 0)}
-        if t == "SPLIT" and split_ratio(a) > 0:
+        if t in _SPLIT_TYPES and split_ratio(a) > 0:
             rec["split"] = split_ratio(a)
         elif t in ACQUIRE:
             rec["shares"] = float(a.get("shares") or 0)

@@ -91,12 +91,12 @@ export function AddFuturesForm({ sub, brokers, onDone, onCancel }) {
       finally { if (seq === lookupSeq.current) setSearching(false) }
     }, 350)
     return () => clearTimeout(debounceRef.current)
-  }, [query, isOpt, sub])
+  }, [query, isOpt, sub, subType])
 
   // 合约代码拼接: 品种 ticker(symbol_dict.ticker, 如 IF/CU) + 月份(YYMM) + 交易所后缀
   // 基底用 ticker(裸品种字母)而非 code: code 是全表唯一编号, 品种行可能带后缀(如 CU.SHF),
   // 一旦带后缀拼出来会变成 CU.SHF2601.SHF 这种错码。
-  // symbol_dict.suffix 由你直接维护为同花顺后缀(SHF/CFE...), 原样拼接; 期货品种只查库, 报价那一步才用 ticker 取价
+  // suffix 由后端从 exchange.suffix_comm 派生(回落 suffix_ths), 原样拼接; 库里不再存该列
   // 期权拼码: 品种+年月-C/P-行权价.后缀 (如 IO2701-C-4000.CFE)
   // C/P 由独立 optionType 决定, 与 direction(权利方/义务方) 正交: 四态都支持(买看涨/卖看涨/买看跌/卖看跌)
   const cp = optionType === 'PUT' ? 'P' : 'C'
@@ -111,12 +111,6 @@ export function AddFuturesForm({ sub, brokers, onDone, onCancel }) {
   const marginEst = product?.margin_rate && parseFloat(multiplier) > 0 && parseFloat(lots) > 0 && parseFloat(price) > 0
     ? parseFloat(price) * parseFloat(multiplier) * parseFloat(lots) * product.margin_rate
     : null
-  // 手续费自动口径(与后端一致): 分类行比例费率 × 名义金额(价×乘数×手数); 分类行没配费率时
-  // 后端回退券商档案(元/手), 前端就不预显数字
-  const feeAuto = product?.open_fee_rate != null && parseFloat(lots) > 0 && parseFloat(price) > 0 && parseFloat(multiplier) > 0
-    ? parseFloat(price) * parseFloat(multiplier) * parseFloat(lots) * product.open_fee_rate
-    : null
-
   const submit = async () => {
     if (!product) return setErr('请先选择品种')
     if (!thscode) return setErr('合约代码拼接失败: 检查品种行的交易所后缀是否已维护')
@@ -237,7 +231,7 @@ export function AddFuturesForm({ sub, brokers, onDone, onCancel }) {
         {field('手数', lots, setLots, '1', '1')}
         {!isOpt && field('乘数', multiplier, setMultiplier, product?.trade_amount ? String(product.trade_amount) : '5', '1')}
         {field('开仓价', price, setPrice, '现价', '0.01', 'number', 'w-[78px]')}
-        {field('手续费', fee, setFee, feeAuto != null ? feeAuto.toFixed(1) : '自动', '0.01')}
+        {field('手续费', fee, setFee, '自动', '0.01')}
         {!isOpt && (
           <div className="flex flex-col gap-0.5">
             <label className="text-[0.7857rem] text-text-muted truncate" title="开仓价 × 乘数 × 手数 × 保证金率(交易所口径)">保证金</label>

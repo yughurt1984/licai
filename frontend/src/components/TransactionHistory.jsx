@@ -4,17 +4,23 @@ import { bjToEtTime, etToBjTime, fmtPrice, loadBrokers, usTodayDate } from '../h
 
 const enc = (value) => encodeURIComponent(value)
 
+// action_type 统一取值:
+// OPEN/开仓 CLOSE/平仓 C-DIVIDEND/现金股息 S-DIVIDEND/送股 STOCK-SPLIT/拆股 REVERSE-SPLIT/合股
+// 期权另有 EXERCISE/行权。
 const ACTION_TYPES = [
-  { value: 'BUY', label: '买入' },
-  { value: 'SELL', label: '卖出' },
-  { value: 'ADD', label: '补仓(加仓)' },
-  { value: 'REDUCE', label: '减仓' },
-  { value: 'DIVIDEND', label: '现金分红' },
-  { value: 'BONUS', label: '送股/转增' },
+  { value: 'OPEN', label: '开仓' },
+  { value: 'CLOSE', label: '平仓' },
+  { value: 'DIVIDEND', label: '股息' },
+  { value: 'STOCK_DIVIDEND', label: '送股' },
 ]
 // 港美股另有拆股/合股: 价格栏填比例(1 拆 4 填 4, 10 合 1 填 0.1), 数量为 0, 不产生现金流
-const SPLIT_TYPE = { value: 'SPLIT', label: '拆股/合股' }
-const typesOf = (market) => (market === 'A' || market === 'OF') ? ACTION_TYPES : [...ACTION_TYPES, SPLIT_TYPE]
+const SPLIT_TYPES = [
+  { value: 'STOCK_SPLIT', label: '拆股' },
+  { value: 'REVERSE_SPLIT', label: '合股' },
+]
+// 拆合股判定(SPLIT 为迁移前旧值兜底)
+const SPLIT_SET = new Set(['SPLIT', 'STOCK_SPLIT', 'REVERSE_SPLIT'])
+const typesOf = (market) => (market === 'A' || market === 'OF') ? ACTION_TYPES : [...ACTION_TYPES, ...SPLIT_TYPES]
 const FX_HINT = '成交汇率(1 外币 = ? 人民币), 可选; 留空按成交日中行牌价自动取, 填结单上的汇率更准'
 
 // 期货/期权(同花顺 thscode, 如 CU2601.SHF): 流水只有 开仓/平仓, 每笔带方向
@@ -25,11 +31,15 @@ const isDerivCode = (code) => {
   const b = c.split('.')[0]
   return !(b.length === 6 && /^\d+$/.test(b))   // 6 位数字主体是 A股/ETF 新格式
 }
+// 期权合约码带 C/P 段(如 IO2701-C-4000.CFE): 流水类型另有行权
+const isOptCode = (code) => /-[CP]-/.test(String(code || '').toUpperCase())
 const DERIV_TYPES = [{ value: 'OPEN', label: '开仓' }, { value: 'CLOSE', label: '平仓' }]
+const OPT_TYPES = [...DERIV_TYPES, { value: 'EXERCISE', label: '行权' }]
 // 做空的股票行(参考期货模式): 标明真实交易方向 —— 卖出开仓、买入平仓
 const SHORT_STOCK_TYPES = [{ value: 'OPEN', label: '开仓(卖出)' }, { value: 'CLOSE', label: '平仓(买入)' }]
 
-const ACQUIRE_TYPES = new Set(['BUY', 'ADD', 'BONUS'])
+// 增持侧(绿): 开仓 / 送股; CLOSE/行权/股息/拆合股 归减持侧(红), 与迁移前 BONUS=绿一致
+const ACQUIRE_TYPES = new Set(['OPEN', 'STOCK_DIVIDEND'])
 
 // 港美股流水按原币记: 价格、手续费都是港元/美元; 股数没有 100 股一手的规则
 const marketOf = (code) => {
@@ -68,10 +78,11 @@ const DirectionBadge = ({ d }) => d ? (
 ) : null
 
 function ActionRow({ action, editing, onSave, onCancel, onEdit, onDelete, brokers = [], market = 'A', code = '', direction = '' }) {
-  // 开平仓语义: 期货/期权代码, 或做空股票行(direction=SHORT)
+  // 开平仓语义: 期货/期权代码(期权另有行权), 或做空股票行(direction=SHORT)
   const rowIsDeriv = isDerivCode(code)
   const isOpenClose = rowIsDeriv || direction === 'SHORT'
-  const types = rowIsDeriv ? DERIV_TYPES : direction === 'SHORT' ? SHORT_STOCK_TYPES : typesOf(market)
+  const types = rowIsDeriv ? (isOptCode(code) ? OPT_TYPES : DERIV_TYPES)
+    : direction === 'SHORT' ? SHORT_STOCK_TYPES : typesOf(market)
   // 草稿里的 trade_time 是界面时区(美股=美东), 保存时再换回北京时间
   const toDraft = (a) => market === 'US' && a.trade_time
     ? { ...a, trade_time: localTime(market, a.trade_date, String(a.trade_time).slice(0, 5)) }
@@ -83,7 +94,7 @@ function ActionRow({ action, editing, onSave, onCancel, onEdit, onDelete, broker
   if (!editing) {
     const isAcquire = isOpenClose ? action.action_type === 'OPEN' : ACQUIRE_TYPES.has(action.action_type)
     const typeLabel = types.find(t => t.value === action.action_type)?.label || action.action_type
-    const isSplit = action.action_type === 'SPLIT'
+    const isSplit = SPLIT_SET.has(action.action_type)
     const feeOverride = action.fee != null   // 用户手填了 override
     return (
       <tr className="border-t border-border-subtle hover:bg-surface-2/30">
@@ -115,6 +126,9 @@ function ActionRow({ action, editing, onSave, onCancel, onEdit, onDelete, broker
   // draft.fee: null/undefined = 自动估; '' = 显式清空; 数字 = override
   const feeInput = draft.fee == null ? '' : String(draft.fee)
   const onFeeChange = (v) => setDraft({ ...draft, fee: v === '' ? null : (parseFloat(v) || 0), fee_set: true })
+  // draft.tax: null/undefined = 未填; 数字 = 已填(印花税/预扣税, 与 fee 分列)
+  const taxInput = draft.tax == null ? '' : String(draft.tax)
+  const onTaxChange = (v) => setDraft({ ...draft, tax: v === '' ? null : (parseFloat(v) || 0), tax_set: true })
 
   return (
     <tr className="border-t border-border-subtle bg-surface-3/40">
@@ -131,8 +145,8 @@ function ActionRow({ action, editing, onSave, onCancel, onEdit, onDelete, broker
           {brokers.map(b => <option key={b.id} value={b.name}>{b.name}</option>)}
         </select>
       </td>
-      <td className="py-1.5 px-2"><input type="number" step="0.0001" className="bg-bg border border-border rounded px-1.5 py-0.5 text-[0.8571rem] w-20 text-right font-mono" value={draft.price} onChange={e => setDraft({ ...draft, price: parseFloat(e.target.value) || 0 })} title={draft.action_type === 'SPLIT' ? '拆股比例: 1 拆 4 填 4, 10 合 1 填 0.1' : undefined} />
-        {market !== 'A' && draft.action_type !== 'SPLIT' && <input type="number" step="0.0001" min="0" placeholder="汇率" title={FX_HINT}
+      <td className="py-1.5 px-2"><input type="number" step="0.0001" className="bg-bg border border-border rounded px-1.5 py-0.5 text-[0.8571rem] w-20 text-right font-mono" value={draft.price} onChange={e => setDraft({ ...draft, price: parseFloat(e.target.value) || 0 })} title={SPLIT_SET.has(draft.action_type) ? '拆股比例: 1 拆 4 填 4, 10 合 1 填 0.1' : undefined} />
+        {market !== 'A' && !SPLIT_SET.has(draft.action_type) && <input type="number" step="0.0001" min="0" placeholder="汇率" title={FX_HINT}
           className="bg-bg border border-border rounded px-1.5 py-0.5 text-[0.7857rem] w-20 text-right font-mono mt-1 block text-text-dim"
           value={draft.fx_rate ?? ''} onChange={e => setDraft({ ...draft, fx_rate: e.target.value === '' ? null : (parseFloat(e.target.value) || 0), fx_set: true })} />}
       </td>
@@ -143,6 +157,12 @@ function ActionRow({ action, editing, onSave, onCancel, onEdit, onDelete, broker
           className="bg-bg border border-border rounded px-1.5 py-0.5 text-[0.8571rem] w-20 text-right font-mono"
           value={feeInput} onChange={e => onFeeChange(e.target.value)}
           title={`留空 = 用券商费率自动估算; 填值 = 覆盖(单位 ${CCY[market]})`} />
+      </td>
+      <td className="py-1.5 px-2">
+        <input type="number" step="0.01" min="0" placeholder="0"
+          className="bg-bg border border-border rounded px-1.5 py-0.5 text-[0.8571rem] w-20 text-right font-mono"
+          value={taxInput} onChange={e => onTaxChange(e.target.value === '' ? null : (parseFloat(e.target.value) || 0))}
+          title={`税(印花税/分红预扣税, 单位 ${CCY[market]}) — 与手续费分列满足统计`} />
       </td>
       <td className="py-1.5 px-2"><input type="text" className="bg-bg border border-border rounded px-1.5 py-0.5 text-[0.8571rem] w-full" placeholder="备注" value={draft.note || ''} onChange={e => setDraft({ ...draft, note: e.target.value })} /></td>
       <td className="py-1.5 px-2 text-center">
@@ -156,9 +176,8 @@ function ActionRow({ action, editing, onSave, onCancel, onEdit, onDelete, broker
 export default function TransactionHistory({ stockCode, stockName, direction, contractMultiplier, defaultActionType, onClose, onChange }) {
   const market = isDerivCode(stockCode) ? 'FUT' : marketOf(stockCode)
   const isDeriv = market === 'FUT'
-  // 开平仓语义: 期货/期权, 或做空股票行(参考期货模式)
-  const useOpenClose = isDeriv || direction === 'SHORT'
-  const addTypes = isDeriv ? DERIV_TYPES : direction === 'SHORT' ? SHORT_STOCK_TYPES : typesOf(market)
+  const addTypes = isDeriv ? (isOptCode(stockCode) ? OPT_TYPES : DERIV_TYPES)
+    : direction === 'SHORT' ? SHORT_STOCK_TYPES : typesOf(market)
   const [actions, setActions] = useState([])
   const [loading, setLoading] = useState(true)
   const [editingId, setEditingId] = useState(null)
@@ -172,12 +191,13 @@ export default function TransactionHistory({ stockCode, stockName, direction, co
     return () => window.removeEventListener('licai:brokers-changed', onChange)
   }, [])
   const [newAction, setNewAction] = useState({
-    action_type: defaultActionType || (useOpenClose ? 'OPEN' : 'BUY'),
+    action_type: defaultActionType || 'OPEN',   // 统一 action_type: 默认开仓
     direction: direction || 'LONG',     // 期货/期权/空头股票: 本行方向, 开/平仓都带
     broker: '',
     price: '',
     shares: '',
     fee: '',
+    tax: '',
     trade_date: defaultDate(market),
     trade_time: '',     // 可选 HH:MM 成交时刻(美股按美东); 留空走录入时间, 供分时图打点
     note: '',
@@ -204,7 +224,7 @@ export default function TransactionHistory({ stockCode, stockName, direction, co
   useEffect(() => { load() }, [stockCode])
 
   const handleAdd = async () => {
-    const isSplit = newAction.action_type === 'SPLIT'
+    const isSplit = SPLIT_SET.has(newAction.action_type)
     if (!newAction.price || (!isSplit && !newAction.shares) || !newAction.trade_date) return alert('请填完整')
     const body = {
       ...newAction,
@@ -230,12 +250,17 @@ export default function TransactionHistory({ stockCode, stockName, direction, co
     } else {
       delete body.fee
     }
+    if (newAction.tax != null && newAction.tax !== '') {
+      body.tax = parseFloat(newAction.tax)
+    } else {
+      delete body.tax
+    }
     await fetchJSON(`/api/portfolio/${enc(stockCode)}/actions`, {
       method: 'POST',
       body: JSON.stringify(body),
     })
     setAdding(false)
-    setNewAction({ action_type: isDeriv || direction === 'SHORT' ? 'OPEN' : 'BUY', broker: '', price: '', shares: '', trade_date: defaultDate(market), trade_time: '', note: '', fee: '', fx_rate: '' })
+    setNewAction({ action_type: 'OPEN', broker: '', price: '', shares: '', trade_date: defaultDate(market), trade_time: '', note: '', fee: '', tax: '', fx_rate: '' })
     await load()
     onChange?.()
   }
@@ -252,11 +277,21 @@ export default function TransactionHistory({ stockCode, stockName, direction, co
     }
     // 改了汇率: 填值 = 按结单汇率; 清空(传 0) = 回退按成交日牌价自动取
     if (draft.fx_set) body.fx_rate = draft.fx_rate > 0 ? draft.fx_rate : 0
-    if (draft.action_type === 'SPLIT') body.shares = 0
+    if (SPLIT_SET.has(draft.action_type)) body.shares = 0
     // 用户改了 fee (fee_set 标记): 显式传 fee (null=清空回退自动估)
     if (draft.fee_set) {
       body.fee = draft.fee
       body.fee_set = true
+    }
+    // 用户改了 tax (tax_set 标记): 显式传 tax (null=清空)
+    if (draft.tax_set) {
+      body.tax = draft.tax
+      body.tax_set = true
+    }
+    // 用户改了 tax (tax_set 标记): 同 fee 模式
+    if (draft.tax_set) {
+      body.tax = draft.tax
+      body.tax_set = true
     }
     await fetchJSON(`/api/portfolio/actions/${draft.id}`, {
       method: 'PUT',
@@ -299,6 +334,7 @@ export default function TransactionHistory({ stockCode, stockName, direction, co
                   <th className="py-2 px-2 text-right font-normal">价格</th>
                   <th className="py-2 px-2 text-right font-normal">数量</th>
                   <th className="py-2 px-2 text-right font-normal" title="手续费 (自动按券商费率估; 编辑可填实际值覆盖)">手续费</th>
+                  <th className="py-2 px-2 text-right font-normal" title="税 (印花税/分红预扣税; 与手续费分列)">税</th>
                   <th className="py-2 px-2 text-left font-normal">备注</th>
                   <th className="py-2 px-2 text-center font-normal w-24">操作</th>
                 </tr>
@@ -343,14 +379,15 @@ export default function TransactionHistory({ stockCode, stockName, direction, co
                         {brokers.map(b => <option key={b.id} value={b.name}>{b.name}</option>)}
                       </select>
                     </td>
-                    <td className="py-1.5 px-2"><input type="number" step="0.0001" className="bg-bg border border-border rounded px-1.5 py-0.5 text-[0.8571rem] w-20 text-right font-mono" placeholder={newAction.action_type === 'SPLIT' ? '比例' : '价格'} value={newAction.price} onChange={e => setNewAction({ ...newAction, price: e.target.value })} title={newAction.action_type === 'SPLIT' ? '拆股比例: 1 拆 4 填 4, 10 合 1 填 0.1' : undefined} />
-                      {market !== 'A' && newAction.action_type !== 'SPLIT' && <input type="number" step="0.0001" min="0" placeholder="汇率(可选)" title={FX_HINT}
+                    <td className="py-1.5 px-2"><input type="number" step="0.0001" className="bg-bg border border-border rounded px-1.5 py-0.5 text-[0.8571rem] w-20 text-right font-mono" placeholder={SPLIT_SET.has(newAction.action_type) ? '比例' : '价格'} value={newAction.price} onChange={e => setNewAction({ ...newAction, price: e.target.value })} title={SPLIT_SET.has(newAction.action_type) ? '拆股比例: 1 拆 4 填 4, 10 合 1 填 0.1' : undefined} />
+                      {market !== 'A' && !SPLIT_SET.has(newAction.action_type) && <input type="number" step="0.0001" min="0" placeholder="汇率(可选)" title={FX_HINT}
                         className="bg-bg border border-border rounded px-1.5 py-0.5 text-[0.7857rem] w-20 text-right font-mono mt-1 block text-text-dim"
                         value={newAction.fx_rate ?? ''} onChange={e => setNewAction({ ...newAction, fx_rate: e.target.value })} />}
                     </td>
-                    <td className="py-1.5 px-2">{newAction.action_type === 'SPLIT' ? <span className="text-[0.7857rem] text-text-dim">--</span>
+                    <td className="py-1.5 px-2">{SPLIT_SET.has(newAction.action_type) ? <span className="text-[0.7857rem] text-text-dim">--</span>
                       : <input type="number" step={market === 'A' && !isDeriv ? 100 : (market === 'US' || market === 'OF') ? 'any' : 1} min={market === 'A' && !isDeriv ? 100 : (market === 'US' || market === 'OF') ? 0.0001 : 1} className="bg-bg border border-border rounded px-1.5 py-0.5 text-[0.8571rem] w-20 text-right font-mono" placeholder="数量" value={newAction.shares} onChange={e => setNewAction({ ...newAction, shares: e.target.value })} />}</td>
                     <td className="py-1.5 px-2"><input type="number" step="0.01" min="0" className="bg-bg border border-border rounded px-1.5 py-0.5 text-[0.8571rem] w-20 text-right font-mono" placeholder="自动估" value={newAction.fee ?? ''} onChange={e => setNewAction({ ...newAction, fee: e.target.value })} title={`留空 = 按券商费率自动估; 填值 = 实际手续费(单位 ${CCY[market]})`} /></td>
+                    <td className="py-1.5 px-2"><input type="number" step="0.01" min="0" className="bg-bg border border-border rounded px-1.5 py-0.5 text-[0.8571rem] w-20 text-right font-mono" placeholder="0" value={newAction.tax ?? ''} onChange={e => setNewAction({ ...newAction, tax: e.target.value })} title={`税(印花税/分红预扣税, 单位 ${CCY[market]}) — 与手续费分列满足统计`} /></td>
                     <td className="py-1.5 px-2"><input type="text" className="bg-bg border border-border rounded px-1.5 py-0.5 text-[0.8571rem] w-full" placeholder="备注" value={newAction.note} onChange={e => setNewAction({ ...newAction, note: e.target.value })} /></td>
                     <td className="py-1.5 px-2 text-center">
                       <button onClick={handleAdd} className="text-[0.7857rem] text-bull hover:underline cursor-pointer mr-2">确认</button>

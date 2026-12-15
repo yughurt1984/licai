@@ -80,7 +80,7 @@ async def main():
     if write and row:
         await save_symbol_dict([(
             row["code"], row["name"], row["ticker"], row["sub_assets_type"],
-            row["suffix"], None, None, row["source"], None, None, row.get("exchange_mic"))])
+            row.get("exchange_mic"), None, None, row["source"], None, None)])
         print(f"\n[4] 已写入 symbol_dict: {row['code']} (trade_amount/margin_rate 留空, 后续补全)")
 
 

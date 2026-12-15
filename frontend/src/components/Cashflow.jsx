@@ -1,429 +1,343 @@
-import { useState, useEffect, useCallback, useMemo } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { fetchJSON } from '../hooks/useApi'
 import { fmtMoney } from '../helpers'
 
-// 当月 YYYY-MM
-function nowMonth() {
-  const d = new Date()
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
-}
+// ============================================================
+// 资金对账 — 证券账户现金余额的推导与核对(替代原资金·现金流页)。
+//
+// 原理: 余额不是记录出来的, 是推导出来的 ——
+//   推导余额 = 初始建账 + Σ出入金/结息(人工维护) + Σ交易现金影响(position_actions 推导)
+// 把券商 App 显示的实际余额手填进来, 与推导余额的差额 = 漏记的流水/估费偏差。
+// 事件与对账快照存 account_cash_events / cash_reconcile(均人工维护)。
+// ============================================================
 
-const colorPos = (v) => v == null ? 'text-text-dim'
-  : v > 0 ? 'text-bull-bright'  // 储蓄/收入正向 = 绿
-  : v < 0 ? 'text-bear-bright'  // 净支出 = 红
-  : 'text-text-dim'
-
-// 12 months ago → now (含当前)
-function recentMonths(n) {
-  const out = []
-  const d = new Date()
-  for (let i = 0; i < n; i++) {
-    out.push(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`)
-    d.setMonth(d.getMonth() - 1)
-  }
-  return out.reverse()
-}
-
-function BudgetTracker({ summary, onSaveRate }) {
-  const [editingRate, setEditingRate] = useState(false)
-  const [rateInput, setRateInput] = useState('')
-  const cur = summary?.current
-  const cap = summary?.hard_cap
-  const soft = summary?.soft_avg
-  const rate = summary?.savings_rate_target ?? 0.3
-  const actual = cur?.discretionary ?? 0
-
-  if (!cap && soft == null && !cur) return null
-
-  const startEdit = () => {
-    setRateInput((rate * 100).toFixed(0))
-    setEditingRate(true)
-  }
-  const saveRate = async () => {
-    const v = parseFloat(rateInput)
-    if (isNaN(v) || v < 0 || v > 95) {
-      alert('储蓄率需在 0-95 之间')
-      return
-    }
-    await onSaveRate(v / 100)
-    setEditingRate(false)
-  }
-
-  // 进度条 % (相对硬上限). 超过 100% 时仍显示 100% (后面文案标超出量)
-  const pct = cap > 0 ? Math.min(100, (actual / cap) * 100) : 0
-  // soft_avg 在条上的位置 (相对 cap)
-  const softPct = (cap > 0 && soft != null) ? Math.min(100, (soft / cap) * 100) : null
-
-  // 状态颜色
-  const overCap = cap != null && actual > cap
-  const overSoft = soft != null && actual > soft
-  const toneClass = overCap ? 'text-bear-bright' : overSoft ? 'text-warn' : 'text-bull-bright'
-  const fillColor = overCap ? '#cf5c5c' : overSoft ? '#d4a05c' : '#5fa86c'
-
-  let msg
-  if (cap == null && soft == null) {
-    msg = <span className="text-text-dim">填一下当月收入/固定开销，就能算出可支配预算上限</span>
-  } else if (overCap) {
-    msg = <span className="text-bear-bright">已超上限 <span className="font-mono">¥{fmtMoney(actual - cap)}</span> · 需要克制后续支出</span>
-  } else if (overSoft) {
-    msg = <>
-      <span className="text-warn">已超 3 月均值 <span className="font-mono">¥{fmtMoney(actual - soft)}</span></span>
-      <span className="text-text-dim mx-1.5">·</span>
-      <span className="text-text-dim">距上限还剩 <span className="font-mono text-text">¥{fmtMoney(cap - actual)}</span></span>
-    </>
-  } else if (cap != null) {
-    msg = <>
-      <span className="text-bull-bright">剩余 <span className="font-mono">¥{fmtMoney(cap - actual)}</span> 安全</span>
-      {soft != null && actual < soft && (
-        <span className="text-text-dim ml-2">还在均值之下 <span className="font-mono">¥{fmtMoney(soft - actual)}</span></span>
-      )}
-    </>
-  } else {
-    msg = <span className="text-text-dim">本月还没填收入，无法算上限。3 月均值参考: <span className="font-mono text-text">¥{fmtMoney(soft || 0)}</span></span>
-  }
-
-  return (
-    <div className="bg-surface-3 rounded-md px-3 py-2.5 mb-3">
-      <div className="flex items-baseline justify-between flex-wrap gap-2 mb-1.5">
-        <div className="text-[0.7857rem] text-text-dim flex items-baseline gap-1.5 flex-wrap">
-          <span className="text-[0.8214rem] text-text-bright font-semibold">可支配预算</span>
-          {cap != null && (
-            <>
-              <span>· 上限 <span className="font-mono text-text">¥{fmtMoney(cap)}</span></span>
-              <span className="text-text-muted">(储蓄率 {(rate * 100).toFixed(0)}% 反推)</span>
-            </>
-          )}
-          {soft != null && (
-            <span>· 3 月均 <span className="font-mono text-text">¥{fmtMoney(soft)}</span></span>
-          )}
-        </div>
-        {editingRate ? (
-          <div className="flex items-center gap-1">
-            <input type="number" min="0" max="95" value={rateInput}
-              onChange={e => setRateInput(e.target.value)}
-              onKeyDown={e => { if (e.key === 'Enter') saveRate() }}
-              autoFocus
-              className="w-12 bg-bg border border-border rounded px-1.5 py-0.5 text-[0.7857rem] font-mono text-text outline-none focus:border-accent" />
-            <span className="text-[0.75rem] text-text-dim">%</span>
-            <button onClick={saveRate}
-              className="text-[0.75rem] text-accent hover:underline cursor-pointer ml-1">保存</button>
-            <button onClick={() => setEditingRate(false)}
-              className="text-[0.75rem] text-text-dim hover:text-text cursor-pointer ml-1">取消</button>
-          </div>
-        ) : (
-          <button onClick={startEdit}
-            className="text-[0.75rem] text-text-dim hover:text-accent cursor-pointer underline decoration-dotted underline-offset-2">
-            目标储蓄率 {(rate * 100).toFixed(0)}% 改
-          </button>
-        )}
-      </div>
-
-      {cap != null && (
-        <>
-          <div className="relative h-2.5 bg-bg rounded-full overflow-hidden mb-1.5">
-            <div className="absolute top-0 left-0 h-full rounded-full transition-all"
-              style={{ width: pct + '%', background: fillColor }} />
-            {/* 软线: 3月均位置 */}
-            {softPct != null && (
-              <div className="absolute top-0 h-full w-px bg-text-muted"
-                style={{ left: `calc(${softPct}% - 0.5px)` }} />
-            )}
-          </div>
-          <div className="flex items-baseline justify-between text-[0.7857rem]">
-            <span className="text-text-dim">
-              本月已花 <span className={`font-mono font-semibold ${toneClass}`}>¥{fmtMoney(actual)}</span>
-              <span className="text-text-muted"> / ¥{fmtMoney(cap)}</span>
-              <span className="text-text-muted ml-1">({(actual / cap * 100).toFixed(0)}%)</span>
-            </span>
-          </div>
-        </>
-      )}
-
-      <div className="text-[0.7857rem] mt-1.5 leading-relaxed">{msg}</div>
-    </div>
-  )
-}
-
-function NetTrend({ entries }) {
-  // 12 月柱图: 净储蓄. 缺月柱子留白. 高度按绝对值最大归一.
-  const months = recentMonths(12)
-  const byMonth = Object.fromEntries((entries || []).map(e => [e.month, e]))
-  const data = months.map(m => ({
-    month: m,
-    value: byMonth[m] ? (byMonth[m].net_savings || 0) : null,
-  }))
-  const maxAbs = Math.max(1, ...data.map(d => Math.abs(d.value || 0)))
-  const W = 480, H = 60, P = 6
-  const barW = (W - P * 2) / months.length - 2
-
-  return (
-    <div className="bg-surface-3 rounded-md px-2 py-2">
-      <div className="text-[0.75rem] text-text-dim mb-1">最近 12 月净储蓄趋势</div>
-      <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-[60px]">
-        {/* 0 轴 */}
-        <line x1={P} y1={H/2} x2={W-P} y2={H/2} stroke="var(--color-border-subtle)" strokeWidth="1" />
-        {data.map((d, i) => {
-          const x = P + i * (barW + 2)
-          if (d.value == null) return (
-            <rect key={i} x={x} y={H/2 - 1} width={barW} height={2}
-              fill="var(--color-border-subtle)" opacity="0.6" />
-          )
-          const h = (Math.abs(d.value) / maxAbs) * (H/2 - 4)
-          const y = d.value >= 0 ? H/2 - h : H/2
-          const c = d.value >= 0 ? '#5fa86c' : '#cf5c5c'
-          return <rect key={i} x={x} y={y} width={barW} height={Math.max(1, h)} fill={c} rx="1" />
-        })}
-        {/* 标签: 最早/最近 */}
-        <text x={P} y={H - 1} fontSize="8" fill="var(--color-text-muted)">
-          {months[0].slice(2)}
-        </text>
-        <text x={W - P} y={H - 1} fontSize="8" fill="var(--color-text-muted)" textAnchor="end">
-          {months[months.length - 1].slice(2)}
-        </text>
-      </svg>
-    </div>
-  )
-}
-
-function CashflowEditor({ entry, month, onSave, onClose }) {
-  const [income, setIncome] = useState(entry?.income ?? '')
-  const [fixed, setFixed] = useState(entry?.fixed_cost ?? '')
-  const [disc, setDisc] = useState(entry?.discretionary ?? '')
-  const [notes, setNotes] = useState(entry?.notes ?? '')
-  const [saving, setSaving] = useState(false)
-
-  const f = (v) => v === '' ? 0 : parseFloat(v) || 0
-  const net = f(income) - f(fixed) - f(disc)
-
-  const handleSave = async () => {
-    setSaving(true)
-    try {
-      await fetchJSON('/api/cashflow', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          month, income: f(income), fixed_cost: f(fixed), discretionary: f(disc), notes,
-        }),
-      })
-      onSave()
-      onClose()
-    } catch (e) {
-      alert('保存失败: ' + e.message)
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  return (
-    <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/60 backdrop-blur-sm"
-      onClick={onClose}>
-      <div className="bg-surface-2 border border-border rounded-xl p-5 w-[420px] max-w-[95vw] space-y-3"
-        onClick={e => e.stopPropagation()}>
-        <div className="flex items-baseline justify-between">
-          <h3 className="text-[1rem] font-semibold text-text-bright m-0">月度现金流 · {month}</h3>
-          <button onClick={onClose} className="text-text-dim hover:text-text text-[1.2857rem] leading-none px-2 cursor-pointer">×</button>
-        </div>
-
-        {[
-          ['income', '月收入(税后)', income, setIncome, 'text-bull-bright'],
-          ['fixed', '固定开销 (房租 / 餐饮 / 账单 / 还贷)', fixed, setFixed, 'text-text'],
-          ['disc',  '可自由支配 (购物 / 娱乐 / 旅行)', disc, setDisc, 'text-warn'],
-        ].map(([k, label, v, setter, cls]) => (
-          <div key={k}>
-            <label className="text-[0.8214rem] text-text-dim block mb-1">{label}</label>
-            <input type="number" inputMode="decimal" placeholder="0"
-              value={v} onChange={e => setter(e.target.value)}
-              className={`w-full bg-bg border border-border rounded-lg px-3 py-2 text-[0.9286rem] font-mono outline-none focus:border-accent transition-colors ${cls}`} />
-          </div>
-        ))}
-
-        <div>
-          <label className="text-[0.8214rem] text-text-dim block mb-1">备注 (可选)</label>
-          <input type="text" placeholder="" value={notes} onChange={e => setNotes(e.target.value)}
-            className="w-full bg-bg border border-border rounded-lg px-3 py-2 text-[0.8571rem] outline-none focus:border-accent transition-colors" />
-        </div>
-
-        <div className="bg-surface-3 rounded-md px-3 py-2 flex items-center justify-between">
-          <span className="text-[0.8214rem] text-text-dim">净储蓄 (= 收入 − 固定 − 可支配)</span>
-          <span className={`font-mono font-semibold text-[1rem] ${colorPos(net)}`}>
-            {net >= 0 ? '+' : ''}¥{fmtMoney(Math.abs(net))}
-          </span>
-        </div>
-
-        <div className="flex gap-2 pt-1">
-          <button onClick={handleSave} disabled={saving}
-            className="flex-1 px-4 py-2 rounded-lg bg-accent text-bg font-medium text-[0.9286rem] hover:opacity-90 disabled:opacity-50 cursor-pointer">
-            {saving ? '保存中...' : '保存'}
-          </button>
-          <button onClick={onClose}
-            className="px-4 py-2 rounded-lg border border-border text-text-dim hover:text-text hover:border-border-med text-[0.9286rem] cursor-pointer">
-            取消
-          </button>
-        </div>
-      </div>
-    </div>
-  )
-}
+const EVENT_LABEL = { initial: '初始建账', deposit: '入金', withdraw: '出金', interest: '结息' }
+const OP_LABEL = { OPEN: '证券买入', CLOSE: '证券卖出', 'C-DIVIDEND': '现金股息',
+                   DIVIDEND: '现金股息', 'S-DIVIDEND': '送股', 'STOCK-SPLIT': '拆股',
+                   'REVERSE-SPLIT': '合股', EXERCISE: '行权', deriv_open: '开仓费',
+                   deriv_close: '平仓盈亏', initial: '初始建账', deposit: '入金',
+                   withdraw: '出金', interest: '结息' }
+// 对账单行: [{date, operation, code, name, quantity, price, amount, balance}]
 
 export default function Cashflow() {
-  const [summary, setSummary] = useState(null)
-  const [entries, setEntries] = useState([])
+  const [accounts, setAccounts] = useState([])       // 每账户资金汇总
+  const [selected, setSelected] = useState(null)     // null = 全部账户
+  const [events, setEvents] = useState([])
+  const [statement, setStatement] = useState(null)
+  const [recon, setRecon] = useState([])
   const [loading, setLoading] = useState(true)
-  const [editingMonth, setEditingMonth] = useState(null)
-  const [showHistory, setShowHistory] = useState(false)
+  const [err, setErr] = useState('')
 
-  const reload = useCallback(async () => {
+  const [adding, setAdding] = useState(false)
+  const [form, setForm] = useState({ broker_id: '', event_type: 'deposit',
+                                     amount: '', event_date: '', note: '' })
+  const [reconForm, setReconForm] = useState({ actual: '', note: '', date: '' })
+  const [busy, setBusy] = useState(false)
+
+  const load = useCallback(async () => {
+    setLoading(true); setErr('')
     try {
-      const [s, l] = await Promise.all([
-        fetchJSON('/api/cashflow/summary'),
-        fetchJSON('/api/cashflow?months=12'),
+      const bq = selected != null ? `?broker_id=${selected}` : ''
+      const [acc, ev, sm, rc] = await Promise.all([
+        fetchJSON('/api/cash/accounts'),
+        fetchJSON(`/api/cash/events${bq}`),
+        fetchJSON(`/api/cash/statement${bq}`),
+        fetchJSON(`/api/cash/reconcile${bq}`),
       ])
-      setSummary(s)
-      setEntries(l.entries || [])
-    } catch (e) {
-      console.error(e)
-    } finally {
-      setLoading(false)
-    }
-  }, [])
+      setAccounts(acc.accounts || [])
+      setEvents(ev.items || [])
+      setStatement(sm || null)
+      setRecon(rc.items || [])
+    } catch (e) { setErr(e?.message || '加载失败') }
+    finally { setLoading(false) }
+  }, [selected])
 
-  useEffect(() => { reload() }, [reload])
+  useEffect(() => { load() }, [load])
 
-  const saveRate = useCallback(async (rate) => {
-    await fetchJSON('/api/cashflow/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ savings_rate_target: rate }),
-    })
-    await reload()
-  }, [reload])
+  const accById = useMemo(() => Object.fromEntries(accounts.map(a => [a.broker_id, a])), [accounts])
+  const selectedName = selected != null ? (accById[selected]?.name || '') : '全部账户'
 
-  const cur = summary?.current
-  const curMonth = summary?.current_month || nowMonth()
-  const editingEntry = useMemo(
-    () => entries.find(e => e.month === editingMonth) || null,
-    [entries, editingMonth],
-  )
+  // ---- 手动事件 CRUD ----
+  const submitEvent = async () => {
+    const f = form
+    if (!f.broker_id || !f.amount || !f.event_date) return alert('账户/金额/日期必填')
+    setBusy(true)
+    try {
+      await fetchJSON('/api/cash/events', { method: 'POST', body: JSON.stringify({
+        broker_id: parseInt(f.broker_id), event_type: f.event_type,
+        amount: parseFloat(f.amount), event_date: f.event_date, note: f.note || '',
+      }) })
+      setAdding(false)
+      setForm({ broker_id: f.broker_id, event_type: 'deposit', amount: '', event_date: '', note: '' })
+      await load()
+    } catch (e) { alert(e?.message || '保存失败') }
+    finally { setBusy(false) }
+  }
+  const deleteEvent = async (id) => {
+    if (!confirm('删除这条资金事件？推导余额会相应变化。')) return
+    await fetchJSON(`/api/cash/events/${id}`, { method: 'DELETE' })
+    await load()
+  }
 
-  const savingsRate = (() => {
-    if (!summary || !summary.avg_income || summary.avg_income <= 0) return null
-    return (summary.avg_net / summary.avg_income) * 100
-  })()
+  // ---- 对账: 手填实际余额 → 快照 ----
+  const submitReconcile = async () => {
+    if (selected == null) return alert('先选择一个具体账户再对账')
+    if (!reconForm.actual || !reconForm.date) return alert('对账日期与实际余额必填')
+    setBusy(true)
+    try {
+      const d = await fetchJSON('/api/cash/reconcile', { method: 'POST', body: JSON.stringify({
+        broker_id: selected, check_date: reconForm.date,
+        actual_balance: parseFloat(reconForm.actual), note: reconForm.note || '',
+      }) })
+      alert(`对账完成: 推导余额 ¥${fmtMoney(d.derived_balance)}, 差异 ${d.diff >= 0 ? '+' : ''}¥${fmtMoney(Math.abs(d.diff))}`)
+      setReconForm({ actual: '', note: '', date: '' })
+      await load()
+    } catch (e) { alert(e?.message || '对账失败') }
+    finally { setBusy(false) }
+  }
+
+  const lastRecon = recon[0]
+  const items = statement?.items || []
+  const finalBalance = statement?.final_balance || 0
+  const totalBalance = accounts.reduce((s, a) => s + (a.balance || 0), 0)
+  const fmt = (v) => `${v >= 0 ? '+' : '−'}¥${fmtMoney(Math.abs(v))}`
+
+  if (loading && !accounts.length && !err) {
+    return <div className="py-16 text-center text-text-dim text-[0.9286rem]">资金对账加载中…</div>
+  }
 
   return (
     <section className="rounded-xl border border-border bg-surface/60 overflow-hidden"
       style={{ animation: 'fade-up 0.4s ease-out' }}>
-      <div className="px-3 md:px-5 py-3 border-b border-border flex items-center justify-between flex-wrap gap-2"
+      {/* 卡头: 账户选择 + 推导余额 */}
+      <div className="px-3 md:px-6 py-3 md:py-4 border-b border-border flex flex-col md:flex-row md:items-center md:justify-between gap-3 flex-wrap"
         style={{ background: 'linear-gradient(180deg, var(--color-surface-2), var(--color-surface))' }}>
-        <div className="flex items-baseline gap-2">
-          <h3 className="text-[0.9286rem] font-semibold text-text-bright m-0">月度现金流</h3>
-          <span className="text-[0.7857rem] text-text-dim">收入 · 开销 · 储蓄</span>
+        <div className="flex flex-col gap-2">
+          <div className="flex items-baseline gap-3 flex-wrap">
+            <h2 className="text-[1.0714rem] font-semibold text-text-bright tracking-wide m-0">资金对账</h2>
+            <span className="text-[0.8571rem] text-text-dim">证券账户现金余额 · 推导 vs 券商实际</span>
+          </div>
+          <div className="flex items-center gap-2 flex-wrap">
+            <button onClick={() => setSelected(null)}
+              className={`px-2.5 py-[3px] rounded text-[0.8571rem] cursor-pointer transition-colors ${selected == null ? 'bg-accent/15 text-accent font-medium' : 'text-text-dim hover:text-text border border-border'}`}>
+              全部账户
+            </button>
+            {accounts.map(a => (
+              <button key={a.broker_id} onClick={() => setSelected(a.broker_id)}
+                className={`px-2.5 py-[3px] rounded text-[0.8571rem] cursor-pointer transition-colors ${selected === a.broker_id ? 'bg-accent/15 text-accent font-medium' : 'text-text-dim hover:text-text border border-border'}`}>
+                {a.name}
+              </button>
+            ))}
+          </div>
         </div>
-        <div className="flex gap-1.5">
-          <button onClick={() => setEditingMonth(curMonth)}
-            className="px-2.5 py-[3px] rounded-md text-[0.7857rem] border border-accent bg-accent/15 text-accent hover:bg-accent/25 cursor-pointer">
-            {cur ? '编辑当月' : '录入当月'}
-          </button>
-          <button onClick={() => setShowHistory(s => !s)}
-            className="px-2.5 py-[3px] rounded-md text-[0.7857rem] border border-border-med text-text-dim hover:text-text hover:border-text-muted cursor-pointer">
-            {showHistory ? '隐藏历史' : `历史 ${entries.length}`}
-          </button>
+        <div className="text-right">
+          <div className="text-[0.8214rem] text-text-dim">
+            {selected != null ? `${selectedName} · 推导余额` : '全部账户合计'}
+          </div>
+          <div className="font-mono font-bold text-[1.3571rem] text-text-bright">
+            ¥{fmtMoney(selected != null
+              ? (accById[selected]?.balance || 0) : totalBalance)}
+          </div>
+          {lastRecon && (
+            <div className="text-[0.75rem] text-text-muted">
+              上次对账 {lastRecon.check_date}: 差异
+              <span className={lastRecon.diff === 0 ? ' text-text-dim' : lastRecon.diff > 0 ? ' text-bull' : ' text-bear'}>
+                {' '}{lastRecon.diff >= 0 ? '+' : ''}¥{fmtMoney(Math.abs(lastRecon.diff))}
+              </span>
+            </div>
+          )}
         </div>
       </div>
 
-      <div className="px-3 md:px-5 py-3">
-        {loading ? (
-          <div className="text-text-dim text-[0.8571rem] text-center py-2">加载中...</div>
+      {err && <div className="px-3 md:px-6 py-2 text-bear text-[0.8571rem] border-b border-border">{err}</div>}
+
+      {/* 账户卡片(全部视图): 每账户余额一览 */}
+      {selected == null && accounts.length > 0 && (
+        <div className="px-3 md:px-6 py-3 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2 border-b border-border-subtle">
+          {accounts.map(a => (
+            <button key={a.broker_id} onClick={() => setSelected(a.broker_id)}
+              className="text-left rounded-lg border border-border px-3 py-2 hover:border-accent/60 transition-colors cursor-pointer bg-surface-2/40">
+              <div className="flex justify-between items-baseline">
+                <span className="text-[0.8571rem] text-text">{a.name}</span>
+                <span className="font-mono text-[0.9286rem] text-text-bright">¥{fmtMoney(a.balance)}</span>
+              </div>
+              <div className="text-[0.75rem] text-text-muted mt-0.5">
+                初始 {a.initial >= 0 ? '+' : ''}{a.initial} · 出入金 {a.deposit >= 0 ? '+' : ''}{a.deposit}/{a.withdraw} · 交易净 {a.trade_net >= 0 ? '+' : ''}{a.trade_net}
+              </div>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* 对账单: 逐笔资金流水 + 后资金金额(新→旧排列, 参考券商交割单) */}
+      <div className="border-b border-border">
+        <div className="px-3 md:px-6 py-2 flex items-baseline justify-between flex-wrap gap-2 border-b border-border-subtle">
+          <span className="text-[0.8214rem] text-text-dim">
+            对账单 —— 逐笔资金流水, 金额为该笔对账户现金的变动, 后资金余额为变动后的账户资金
+          </span>
+          <span className="text-[0.7857rem] text-text-muted font-mono">
+            最新余额 ¥{fmtMoney(finalBalance)}
+          </span>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-[0.8571rem]">
+            <thead>
+              <tr className="text-text-dim text-left border-b border-border-subtle">
+                <th className="py-1.5 px-3 font-normal">日期</th>
+                <th className="py-1.5 px-2 font-normal">操作</th>
+                <th className="py-1.5 px-2 font-normal">证券代码</th>
+                <th className="py-1.5 px-2 font-normal">证券名称</th>
+                <th className="py-1.5 px-2 text-right font-normal">成交数量</th>
+                <th className="py-1.5 px-2 text-right font-normal">成交均价</th>
+                <th className="py-1.5 px-2 text-right font-normal">成交金额</th>
+                <th className="py-1.5 px-2 text-right font-normal">发生金额</th>
+                <th className="py-1.5 px-3 text-right font-normal">后资金金额</th>
+              </tr>
+            </thead>
+            <tbody>
+              {items.length === 0 && (
+                <tr><td colSpan={9} className="py-4 text-center text-text-dim">
+                  还没有资金流水 —— 录入初始建账或第一笔交易开始
+                </td></tr>
+              )}
+              {items.map(it => {
+                const amt = it.amount || 0
+                const qty = it.quantity
+                const flowColor = amt > 0 ? 'text-bull' : amt < 0 ? 'text-bear' : 'text-text-dim'
+                return (
+                  <tr key={it.date + it.kind + (it.code || '') + it.balance}
+                    className="border-t border-border-subtle hover:bg-surface-2/40 transition-colors">
+                    <td className="py-1.5 px-3 font-mono text-text-dim">{it.date}</td>
+                    <td className="py-1.5 px-2">
+                      <span className={`px-1.5 py-[1px] rounded text-[0.7857rem] font-medium ${amt > 0 ? 'bg-bull/10 text-bull' : amt < 0 ? 'bg-bear/10 text-bear' : 'bg-surface-3 text-text-dim'}`}>
+                        {OP_LABEL[it.operation] || it.operation}
+                      </span>
+                    </td>
+                    <td className="py-1.5 px-2 font-mono text-text">{it.code || '—'}</td>
+                    <td className="py-1.5 px-2 text-text">{it.name || '—'}</td>
+                    <td className="py-1.5 px-2 text-right font-mono text-text-dim">{qty != null ? qty : '—'}</td>
+                    <td className="py-1.5 px-2 text-right font-mono text-text-dim">{it.price != null ? it.price : '—'}</td>
+                    <td className="py-1.5 px-2 text-right font-mono text-text-dim">{it.quantity != null && it.price != null ? `${it.amount >= 0 ? '+' : '−'}¥${fmtMoney(Math.abs(it.price * Math.abs(it.quantity || 0)))}` : '—'}</td>
+                    <td className={`py-1.5 px-2 text-right font-mono ${flowColor}`}>{fmt(it.amount)}</td>
+                    <td className="py-1.5 px-3 text-right font-mono text-text-bright">¥{fmtMoney(it.balance)}</td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+        <div className="px-3 md:px-6 py-1.5 text-[0.75rem] text-text-muted">
+          发生金额 = 该笔对账户现金的变动(买入为负、卖出/分红/入金为正, 含费税) · 人民币口径, 交易按成交日汇率折算
+        </div>
+      </div>
+
+      {/* 对账区: 手填实际余额 */}
+      <div className="px-3 md:px-6 py-3 border-b border-border space-y-2">
+        <div className="text-[0.8214rem] text-text-dim">
+          对账 —— 把券商 App 显示的实际资金余额填进来, 与推导余额的差额就是漏记的流水
+        </div>
+        {selected == null ? (
+          <div className="text-[0.8571rem] text-text-muted py-1">先选择一个具体账户再对账(全部账户视角不区分币种)</div>
         ) : (
-          <>
-            {/* 当月 + 平均 卡片组 */}
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-2 mb-3">
-              <div className="bg-surface-3 rounded-md px-3 py-2">
-                <div className="text-text-dim text-[0.75rem] mb-0.5">当月收入</div>
-                <div className="font-mono font-semibold text-[1rem] text-bull-bright">
-                  ¥{fmtMoney(cur?.income || 0)}
-                </div>
-              </div>
-              <div className="bg-surface-3 rounded-md px-3 py-2">
-                <div className="text-text-dim text-[0.75rem] mb-0.5">固定开销</div>
-                <div className="font-mono font-semibold text-[1rem] text-text">
-                  ¥{fmtMoney(cur?.fixed_cost || 0)}
-                </div>
-              </div>
-              <div className="bg-surface-3 rounded-md px-3 py-2">
-                <div className="text-text-dim text-[0.75rem] mb-0.5">可自由支配</div>
-                <div className="font-mono font-semibold text-[1rem] text-warn">
-                  ¥{fmtMoney(cur?.discretionary || 0)}
-                </div>
-              </div>
-              <div className="bg-surface-3 rounded-md px-3 py-2">
-                <div className="text-text-dim text-[0.75rem] mb-0.5">当月净储蓄</div>
-                <div className={`font-mono font-semibold text-[1rem] ${colorPos(cur?.net_savings || 0)}`}>
-                  {(cur?.net_savings || 0) >= 0 ? '+' : ''}¥{fmtMoney(Math.abs(cur?.net_savings || 0))}
-                </div>
-              </div>
-            </div>
-
-            {/* 平均行 */}
-            {summary && summary.window > 0 && (
-              <div className="flex flex-wrap gap-x-4 gap-y-1 text-[0.8214rem] text-text-dim mb-3">
-                <span>近 {summary.window} 月平均</span>
-                <span>· 收入 <span className="text-text font-mono">¥{fmtMoney(summary.avg_income)}</span></span>
-                <span>· 净储蓄 <span className={`font-mono ${colorPos(summary.avg_net)}`}>
-                  {summary.avg_net >= 0 ? '+' : ''}¥{fmtMoney(Math.abs(summary.avg_net))}
-                </span></span>
-                {savingsRate != null && (
-                  <span>· 储蓄率 <span className={`font-mono ${savingsRate > 30 ? 'text-bull-bright' : savingsRate > 15 ? 'text-text' : 'text-warn'}`}>
-                    {savingsRate.toFixed(1)}%
-                  </span></span>
-                )}
-              </div>
-            )}
-
-            <BudgetTracker summary={summary} onSaveRate={saveRate} />
-
-            <NetTrend entries={entries} />
-
-            {/* 历史表格 */}
-            {showHistory && (
-              <div className="mt-3 border border-border-subtle rounded-md overflow-hidden">
-                <div className="grid grid-cols-[1fr_1fr_1fr_1fr_1fr_auto] gap-2 px-2 py-1.5 text-[0.75rem] text-text-dim bg-surface-2 border-b border-border-subtle font-medium">
-                  <div>月份</div>
-                  <div className="text-right">收入</div>
-                  <div className="text-right">固定</div>
-                  <div className="text-right">可支配</div>
-                  <div className="text-right">净储蓄</div>
-                  <div className="w-[28px]"></div>
-                </div>
-                {entries.length === 0 ? (
-                  <div className="px-2 py-3 text-center text-[0.7857rem] text-text-dim">暂无记录</div>
-                ) : entries.map(e => (
-                  <div key={e.month} className="grid grid-cols-[1fr_1fr_1fr_1fr_1fr_auto] gap-2 px-2 py-1.5 text-[0.8214rem] items-center border-b border-border-subtle last:border-b-0 hover:bg-surface-2/40">
-                    <div className="font-mono text-text">{e.month}</div>
-                    <div className="text-right font-mono text-bull">¥{fmtMoney(e.income || 0)}</div>
-                    <div className="text-right font-mono text-text">¥{fmtMoney(e.fixed_cost || 0)}</div>
-                    <div className="text-right font-mono text-warn">¥{fmtMoney(e.discretionary || 0)}</div>
-                    <div className={`text-right font-mono font-semibold ${colorPos(e.net_savings)}`}>
-                      {e.net_savings >= 0 ? '+' : ''}¥{fmtMoney(Math.abs(e.net_savings || 0))}
-                    </div>
-                    <button onClick={() => setEditingMonth(e.month)}
-                      className="text-text-dim hover:text-accent text-[0.75rem] px-1 cursor-pointer">编辑</button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </>
+          <div className="flex flex-wrap items-end gap-2">
+            <label className="flex flex-col gap-0.5">
+              <span className="text-[10px] text-text-muted">对账日期</span>
+              <input type="date" value={reconForm.date} onChange={e => setReconForm({ ...reconForm, date: e.target.value })}
+                className="bg-bg border border-border rounded px-2 py-1 text-[0.8571rem] font-mono text-text" />
+            </label>
+            <label className="flex flex-col gap-0.5">
+              <span className="text-[10px] text-text-muted">券商实际余额 ¥</span>
+              <input type="number" step="0.01" value={reconForm.actual}
+                onChange={e => setReconForm({ ...reconForm, actual: e.target.value })}
+                className="bg-bg border border-border rounded px-2 py-1 text-[0.8571rem] font-mono text-text w-32" />
+            </label>
+            <label className="flex flex-col gap-0.5 flex-1 min-w-[140px]">
+              <span className="text-[10px] text-text-muted">备注</span>
+              <input value={reconForm.note} onChange={e => setReconForm({ ...reconForm, note: e.target.value })}
+                className="bg-bg border border-border rounded px-2 py-1 text-[0.8571rem] text-text" placeholder="可选" />
+            </label>
+            <button onClick={submitReconcile} disabled={busy}
+              className="px-3 py-1.5 rounded-md bg-accent text-bg font-medium text-[0.8571rem] hover:opacity-90 disabled:opacity-50 cursor-pointer">
+              对账
+            </button>
+          </div>
         )}
       </div>
 
-      {editingMonth && (
-        <CashflowEditor
-          month={editingMonth}
-          entry={editingEntry}
-          onSave={reload}
-          onClose={() => setEditingMonth(null)}
-        />
-      )}
+      {/* 资金事件管理: 列表 + 新增 */}
+      <div className="px-3 md:px-6 py-3 space-y-2">
+        <div className="flex items-center justify-between flex-wrap gap-2">
+          <span className="text-[0.8214rem] text-text-dim">
+            资金事件(初始建账/出入金/结息 —— 来自账单, 人工维护; 交易的现金影响由流水推导, 不在此录)
+          </span>
+          <button onClick={() => setAdding(a => !a)}
+            className="px-3 py-1 rounded border border-accent/50 bg-accent/10 text-accent text-[0.8214rem] hover:bg-accent/20 cursor-pointer">
+            {adding ? '收起' : '+ 记一笔资金事件'}
+          </button>
+        </div>
+        {adding && (
+          <div className="flex flex-wrap items-end gap-2 bg-surface-2/50 border border-border-subtle rounded p-2">
+            <label className="flex flex-col gap-0.5">
+              <span className="text-[10px] text-text-muted">账户</span>
+              <select value={form.broker_id} onChange={e => setForm({ ...form, broker_id: e.target.value })}
+                className="bg-bg border border-border rounded px-2 py-1 text-[0.8571rem] text-text">
+                <option value="">选择…</option>
+                {accounts.map(a => <option key={a.broker_id} value={a.broker_id}>{a.name}</option>)}
+              </select>
+            </label>
+            <label className="flex flex-col gap-0.5">
+              <span className="text-[10px] text-text-muted">类型</span>
+              <select value={form.event_type} onChange={e => setForm({ ...form, event_type: e.target.value })}
+                className="bg-bg border border-border rounded px-2 py-1 text-[0.8571rem] text-text">
+                <option value="initial">初始建账</option>
+                <option value="deposit">入金</option>
+                <option value="withdraw">出金</option>
+                <option value="interest">结息</option>
+              </select>
+            </label>
+            <label className="flex flex-col gap-0.5">
+              <span className="text-[10px] text-text-muted">金额 ¥</span>
+              <input type="number" step="0.01" min="0" value={form.amount}
+                onChange={e => setForm({ ...form, amount: e.target.value })}
+                className="bg-bg border border-border rounded px-2 py-1 text-[0.8571rem] font-mono text-text w-28" />
+            </label>
+            <label className="flex flex-col gap-0.5">
+              <span className="text-[10px] text-text-muted">日期</span>
+              <input type="date" value={form.event_date} onChange={e => setForm({ ...form, event_date: e.target.value })}
+                className="bg-bg border border-border rounded px-2 py-1 text-[0.8571rem] font-mono text-text" />
+            </label>
+            <label className="flex flex-col gap-0.5 flex-1 min-w-[120px]">
+              <span className="text-[10px] text-text-muted">备注</span>
+              <input value={form.note} onChange={e => setForm({ ...form, note: e.target.value })}
+                className="bg-bg border border-border rounded px-2 py-1 text-[0.8571rem] text-text" />
+            </label>
+            <button onClick={submitEvent} disabled={busy}
+              className="px-3 py-1.5 rounded-md bg-accent text-bg font-medium text-[0.8571rem] hover:opacity-90 disabled:opacity-50 cursor-pointer">
+              保存
+            </button>
+          </div>
+        )}
+        {events.length === 0 ? (
+          <div className="text-[0.8571rem] text-text-muted py-2">
+            还没有资金事件 —— 录一笔初始资金开始建账
+          </div>
+        ) : (
+          <div className="space-y-1">
+            {events.map(ev => (
+              <div key={ev.id} className="flex items-center gap-3 text-[0.8571rem] py-1 border-b border-border-subtle/50">
+                <span className="font-mono text-text-dim w-24">{ev.event_date}</span>
+                <span className="w-16 text-text-dim">{EVENT_LABEL[ev.event_type] || ev.event_type}</span>
+                <span className={`font-mono w-28 ${ev.amount >= 0 ? 'text-bull' : 'text-bear'}`}>
+                  {ev.amount >= 0 ? '+' : '−'}¥{fmtMoney(Math.abs(ev.amount))}
+                </span>
+                <span className="text-text-muted flex-1 truncate">{ev.note}</span>
+                <button onClick={() => deleteEvent(ev.id)}
+                  className="text-[0.7857rem] text-bear hover:underline cursor-pointer">删除</button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </section>
   )
 }

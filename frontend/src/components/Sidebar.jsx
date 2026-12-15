@@ -26,7 +26,7 @@ export const NAV = [
   { group: '资产', items: [
     { key: 'portfolio',   label: '持仓' },
     { key: 'ailedger',    label: 'AI记账' },
-    { key: 'cashflow',    label: '资金·现金流' },
+    { key: 'cashflow',    label: '资金对账' },
     { key: 'performance', label: '绩效·基准' },
     { key: 'review',      label: '复盘' },
   ] },

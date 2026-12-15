@@ -11,12 +11,16 @@ fetchone/fetchall、lastrowid、rowcount、commit/rollback、close —— 保持
   - 写事务语义: aiosqlite 是「首条 DML 隐式 BEGIN, commit() 提交, close 未提交即回滚」,
     这里用惰性事务 1:1 还原 —— 每个函数照旧只在自己 commit() 时落库
   - api/export_routes.py 的裸 BEGIN / COMMIT / ROLLBACK 文本语句 → 拦截转译成 asyncpg 事务
-  - bool 参数 → int (SQLite 里布尔就是 0/1 整数, PG 的 SMALLINT 列不吃 bool)
+  - bool 参数原样透传: asyncpg 接受 Python bool 写入 boolean / smallint / numeric 列;
+    反之把 bool 强行转成 0/1 整数会让真正的 BOOLEAN 列报 "a boolean is required"
   - CURRENT_TIMESTAMP 的语义由 database.py 里的 utc_now_text() 函数承担(UTC 文本
     'YYYY-MM-DD HH:MM:SS', 与 SQLite 时代的存储格式逐字节一致)
-  - DATE/TIMESTAMP 列(见 database.py SCHEMA)的类型 codec: 读写边界把 date/datetime 值
-    还原成 'YYYY-MM-DD'/'YYYY-MM-DD HH:MM:SS' 文本, 入参字符串原样透传 —— 应用层照旧
-    消费/传递字符串, 对列型零感知
+  - DATE/TIMESTAMP/TIMESTAMPTZ 列(见 database.py SCHEMA)的类型 codec: 读写边界把
+    date/datetime 值还原成 'YYYY-MM-DD'/'YYYY-MM-DD HH:MM:SS' 文本, 入参字符串原样透传
+    —— 应用层照旧消费/传递字符串, 对列型零感知
+  - NUMERIC 列: 库内按 NUMERIC(p,s) 精确存十进制; 读边界把 asyncpg 的 Decimal 还原成
+    float(应用层几十处算术/JSON 仍按 float 消费), 写边界把 Decimal/int/float/str 原样
+    转成十进制文本 —— 精度问题留在存储层, 不在业务代码里逐列打补丁
 
 库名不存在时自动 CREATE DATABASE (个人单机项目, 方便首启)。
 """
@@ -88,13 +92,34 @@ def _decode_dt(s):
     return s[:19] if isinstance(s, str) and len(s) > 19 else s
 
 
+def _encode_num(v):
+    """NUMERIC 入参 → 十进制文本; bool 显式转 1/0(str(True) 会让 PG 报语法错)。"""
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    return str(v)
+
+
+def _decode_num(s):
+    """PG NUMERIC 文本 → float(应用层既有算术形态); Decimal 不再往外漏。"""
+    if s is None:
+        return None
+    return float(s)
+
+
 async def _init_conn(conn: asyncpg.Connection):
-    """每个池连接注册 date/timestamp 文本 codec(见模块 docstring 末条)。
+    """每个池连接注册 date/timestamp/numeric 文本 codec(见模块 docstring 末条)。
     schema='pg_catalog' 必须显式: 连接的 search_path 是 'ledger,public', 不带 schema
-    asyncpg 会去 ledger/public 里找 date/timestamp 类型直接报 unknown type。"""
-    for typ in ("date", "timestamp"):
+    asyncpg 会去 ledger/public 里找这些类型直接报 unknown type。"""
+    for typ, encoder, decoder in (
+        ("date", _encode_dt, _decode_dt),
+        ("timestamp", _encode_dt, _decode_dt),
+        ("timestamptz", _encode_dt, _decode_dt),
+        ("numeric", _encode_num, _decode_num),
+    ):
         await conn.set_type_codec(typ, schema="pg_catalog",
-                                  encoder=_encode_dt, decoder=_decode_dt, format="text")
+                                  encoder=encoder, decoder=decoder, format="text")
 
 
 class _PlaceholderError(ValueError):
@@ -187,11 +212,6 @@ def _has_bare_qmark(sql: str) -> bool:
     return False
 
 
-def _norm_params(args: tuple) -> tuple:
-    """SQLite 时代布尔就是 0/1 整数; PG 的 SMALLINT 列不收 Python bool。"""
-    return tuple(int(v) if isinstance(v, bool) else v for v in args)
-
-
 _WRITE_RE = re.compile(r"\s*(INSERT|UPDATE|DELETE|MERGE)\b", re.I)
 _TX_CMD_RE = re.compile(r"^\s*(BEGIN|COMMIT|ROLLBACK)\s*;?\s*$", re.I)
 _SELECT_RE = re.compile(r"\s*(SELECT|WITH|TABLE|VALUES)\b", re.I)
@@ -282,7 +302,7 @@ class Conn:
 
     async def execute(self, sql, params=()) -> Cursor:
         pg = to_pg_sql(str(sql))
-        args = _norm_params(tuple(params))
+        args = tuple(params)
 
         m = _TX_CMD_RE.match(pg)
         if m:                                     # 裸事务语句: export_routes 用
@@ -321,7 +341,7 @@ class Conn:
         await self._ensure()
         if _WRITE_RE.match(pg):
             await self._start_tx_if_needed()
-        rows = [tuple(_norm_params(tuple(p))) for p in seq]
+        rows = [tuple(p) for p in seq]
         await self._conn.executemany(pg, rows)
         return Cursor([], status=f"EXECUTE MANY {len(rows)}")
 

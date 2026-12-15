@@ -302,9 +302,9 @@ export function RowActions({ row, visible, onEdit, onHistory, onRemove, onAddLot
       actions.push({ short: '开', label: '开仓', fn: () => onHistory?.(row._raw, 'OPEN') })
       actions.push({ short: '平', label: '平仓', fn: () => onHistory?.(row._raw, 'CLOSE') })
     } else {
-      // A股: 买入/卖出 = 打开流水弹窗并预选 BUY/SELL
-      actions.push({ short: '买', label: '买入', fn: () => onHistory?.(row._raw, 'BUY') })
-      actions.push({ short: '卖', label: '卖出', fn: () => onHistory?.(row._raw, 'SELL') })
+      // 股票(A/港/美): 买入/卖出按钮 = 打开流水弹窗并预选 开仓/平仓(统一 action_type)
+      actions.push({ short: '买', label: '买入', fn: () => onHistory?.(row._raw, 'OPEN') })
+      actions.push({ short: '卖', label: '卖出', fn: () => onHistory?.(row._raw, 'CLOSE') })
     }
     actions.push({ short: '史', label: '流水', fn: () => onHistory?.(row._raw) })
     actions.push({ short: '删', label: '删除', fn: () => onRemove?.(row), danger: true })

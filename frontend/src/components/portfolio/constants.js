@@ -79,11 +79,6 @@ export function isDerivSub(sub) {
 
 export const KEY_TO_ASSET_TYPE = { F: 'FUND', C: 'CRYPTO', R: 'BOT', W: 'WEALTH', M: 'CASH' }
 
-// 券商佣金率（默认万 2.5; 在 config.py 改为你自己的费率）。影响"按股买"模式的手续费自动估算.
-export const BROKER_COMMISSION_RATE = 0.00025
-
-export const BROKER_COMMISSION_MIN = 5
-
 export const STOCK_MARKETS = {
   A: { label: 'A股', placeholder: '600362', hint: '6位代码', minShares: 100, step: 100 },
   HK: { label: '港股', placeholder: '00700', hint: '港股5位代码', minShares: 1, step: 1 },

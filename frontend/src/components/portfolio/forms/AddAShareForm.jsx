@@ -112,7 +112,7 @@ export function AddAShareForm({ sub, initialMarket = 'A', onDone, onCancel, brok
         // 费用按真实交易方向估: 做空的开仓是卖出(印花税在卖出腿)
         const q = await fetchJSON(`/api/portfolio/fee-estimate?stock_code=${encodeURIComponent(stockCode)}` +
           `&price=${price}&shares=${sh}&broker=${encodeURIComponent(broker || '')}` +
-          `&action=${direction === 'SHORT' ? 'SELL' : 'BUY'}` +
+          `&action=${direction === 'SHORT' ? 'CLOSE' : 'OPEN'}` +
           `&trade_date=${encodeURIComponent(form.tradeDate || '')}`)
         if (q?.fee != null && !feeTouchedRef.current) setForm(f => ({ ...f, fee: String(q.fee) }))
       } catch { /* 估算失败就留空(后端按费率自动算兜底) */ }

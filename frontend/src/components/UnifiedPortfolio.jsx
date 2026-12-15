@@ -5,7 +5,7 @@ import SkeletonCard from './Skeleton'
 import Tooltip from './Tooltip'
 import { AllocationDonut, FxHint, MarketChip, RowActions, TodayPulse, TypeChip, TypeMiniInfo, WeightBar } from './portfolio/atoms'
 import { TYPE_COLOR, TYPE_ORDER, TYPE_META, typeFromClassify } from './portfolio/constants'
-import { aggregate, normalizeHolding, todayPnlOf } from './portfolio/model'
+import { aggregate, normalizeHolding, todayPnlOf, realizedOf } from './portfolio/model'
 import { HoldingRow } from './portfolio/HoldingRow'
 import { PortfolioModals } from './portfolio/PortfolioModals'
 import { ClosedPositionsBlock, SummaryStrip } from './portfolio/summary'
@@ -26,7 +26,7 @@ const ASSET_CLASS_TAB_ORDER = ['stock', 'fund', 'derivatives', 'crypto', 'fix-in
 // ============================================================
 // Main
 // ============================================================
-export default function UnifiedPortfolio({ holdings, onEdit, onHistory, onAdd, dataVersion = 0, onHoldingsChanged }) {
+export default function UnifiedPortfolio({ holdings, loading = false, onEdit, onHistory, onAdd, dataVersion = 0, onHoldingsChanged }) {
   const [brokers, setBrokers] = useState([])
   useEffect(() => { loadBrokers().then(setBrokers) }, [])
   // 个人中心改了券商费率 → 立即重拉(顺带清 helpers 的模块缓存)
@@ -88,15 +88,19 @@ export default function UnifiedPortfolio({ holdings, onEdit, onHistory, onAdd, d
       setThesisCodes(new Set((list || []).map(t => t.code)))
     } catch {}
   }, [])
-  useEffect(() => { loadThesisCodes() }, [loadThesisCodes])
+  // 挂载加载(订阅式 effect): setState 走异步回调, 规则按同步误报 —— 按惯例标注
+  useEffect(() => { loadThesisCodes() /* eslint-disable-line react-hooks/set-state-in-effect */ }, [loadThesisCodes])
   const [realized, setRealized] = useState({ stock: 0 })
   const [todayPnl, setTodayPnl] = useState(null)     // 券商口径当日盈亏(后端算)
+  // 已实现统计口径: ALL=全部 | YEAR=本年(自然年, 平仓事件+分红按 trade_date 过滤)
+  const [pnlScope, setPnlScope] = useState('ALL')
 
   const loadRealized = useCallback(async () => {
     try {
-      const s = await fetchJSON('/api/portfolio/realized')
+      const yq = pnlScope === 'YEAR' ? `?year=${new Date().getFullYear()}` : ''
+      const s = await fetchJSON(`/api/portfolio/realized${yq}`)
       // 加权平均口径: 浮动 = 市值 − 成本×份额, 从不含已实现 → 总盈亏 = 浮动 + 已实现
-      // 直接相加(切换日后的平仓事件 + 分红), 无需任何补偿。
+      // 直接相加(全部平仓事件 + 分红; 本年口径由端点按 trade_date 过滤), 无需任何补偿。
       const realizedTotal = s.total_realized_pnl != null
         ? s.total_realized_pnl
         : (s.items || []).reduce((sum, it) => sum + (it.realized_pnl || 0), 0)
@@ -105,7 +109,7 @@ export default function UnifiedPortfolio({ holdings, onEdit, onHistory, onAdd, d
         stockItems: s.items || [],
       })
     } catch (e) { console.error('realized load failed', e) }
-  }, [])
+  }, [pnlScope])
 
   const loadTodayPnl = useCallback(async () => {
     try {
@@ -114,24 +118,35 @@ export default function UnifiedPortfolio({ holdings, onEdit, onHistory, onAdd, d
     } catch { setTodayPnl(null) }
   }, [])
 
-  useEffect(() => {
-    loadRealized()
+  useEffect(() => {   // 挂载加载 + 30s 轮询订阅(setState 在 await 之后, 规则误报)
+    loadRealized() /* eslint-disable-line react-hooks/set-state-in-effect */
     loadTodayPnl()
     const t = setInterval(() => { loadRealized(); loadTodayPnl() }, 30000)
     return () => clearInterval(t)
   }, [loadRealized, loadTodayPnl])
 
   // 交易流水编辑后 (dataVersion 变化): 立即重载已实现, 不用等轮询
-  useEffect(() => {
-    if (dataVersion > 0) { loadRealized(); loadTodayPnl() }
+  useEffect(() => {   // 流水编辑广播: 立即重载(同上, 规则误报)
+    if (dataVersion > 0) { loadRealized() /* eslint-disable-line react-hooks/set-state-in-effect */; loadTodayPnl() }
   }, [dataVersion, loadRealized, loadTodayPnl])
+
+  // 后端当日盈亏 per-code(today_pnl.items): 贴到行上, 摘要条的"今日盈亏"=Σ可见行 →
+  // 与下方各类资产的今日统计天然一致(后端没有的行退回前端纯市值口径)。
+  const todayByCode = useMemo(() => {
+    const m = {}
+    for (const it of (todayPnl?.items || [])) {
+      if (it.today_pnl != null) m[it.code] = it.today_pnl
+    }
+    return m
+  }, [todayPnl])
 
   // 固收已并入持仓账本: rows = holdings(含固收 nav/quote 行, 按目录大类自动归 W 桶)
   const rows = useMemo(() => {
     // 0 持仓的股票/基金 不在主列表显示, 走 "已清仓" 区块
-    const a = (holdings || []).filter(h => (h.shares || 0) > 0).map(normalizeHolding)
+    const a = (holdings || []).filter(h => (h.shares || 0) > 0)
+      .map(h => ({ ...normalizeHolding(h), srvToday: todayByCode[h.stock_code] }))
     return [...a]
-  }, [holdings])
+  }, [holdings, todayByCode])
 
   const filtered = useMemo(
     () => (filter === 'ALL' || !activeTab) ? rows : rows.filter(r => activeTab.buckets.has(r.type)),
@@ -148,6 +163,8 @@ export default function UnifiedPortfolio({ holdings, onEdit, onHistory, onAdd, d
     }
     return m
   }, [realized])
+  // 一组持仓的已实现盈亏合计(与行内 realizedOf 同口径), 供分组/次级行的「已实现盈亏」列展示
+  const realizedSum = (items) => items.reduce((s, it) => s + realizedOf(it, carryByCode[it.code]), 0)
   // 顶部 tab 由 tabDefs 驱动(数据来自 assets_classify); 内容分组仍按桶(TYPE_ORDER)渲染
   // visibleTypes: from filtered rows — drives content section rendering
   const visibleTypes = TYPE_ORDER.filter(t => agg.groups[t])
@@ -166,13 +183,13 @@ export default function UnifiedPortfolio({ holdings, onEdit, onHistory, onAdd, d
   const handleAddLot = (row) => {
     if (row.type === 'A') return  // A股 走 TransactionHistory
     if (row.type === 'T' || row.type === 'O') return show('futLot', row._raw)  // 期货/期权: 同向 OPEN
-    onHistory?.(row._raw, 'BUY')  // 基金/固收持仓: 买入=持仓流水预选 BUY
+    onHistory?.(row._raw, 'OPEN')  // 基金/固收持仓: 买入=持仓流水预选 开仓(OPEN)
   }
   const handleCloseLot = (row) => {
     if (row.type === 'T' || row.type === 'O') show('futClose', row._raw)       // 平仓 CLOSE
   }
   const handleReduceLot = (row) => {
-    onHistory?.(row._raw, 'SELL') // 基金/固收持仓: 卖出=持仓流水预选 SELL
+    onHistory?.(row._raw, 'CLOSE') // 基金/固收持仓: 卖出=持仓流水预选 平仓(CLOSE)
   }
   const handleShowActions = (row) => {
     if (row.type === 'A') return
@@ -194,7 +211,28 @@ export default function UnifiedPortfolio({ holdings, onEdit, onHistory, onAdd, d
 
   const isEmpty = rows.length === 0
   if (isEmpty) {
-    return <SkeletonCard rows={8} label="持仓加载中" />
+    if (loading) return <SkeletonCard rows={8} label="持仓加载中" />
+    const noHoldings = !(holdings || []).length
+    return (
+      <section className="rounded-xl border border-border bg-surface/60 overflow-hidden">
+        <div className="px-3 md:px-6 py-8 flex flex-col items-center gap-3 text-center">
+          <div className="text-[1.0713rem] font-semibold text-text-bright">持仓总览</div>
+          <div className="text-[0.8571rem] text-text-dim">
+            {noHoldings ? '还没有持仓 —— 先添加一项资产开始记账。' : '当前筛选下没有持仓。'}
+          </div>
+          <button
+            onClick={() => (noHoldings ? show('add', 'menu') : setFilter('ALL'))}
+            className="px-4 py-1.5 rounded-md bg-accent text-bg-deeper text-[0.8571rem] font-medium hover:opacity-90 cursor-pointer">
+            {noHoldings ? '+ 添加资产' : '显示全部'}
+          </button>
+        </div>
+        <PortfolioModals
+          open={open} show={show} hide={hide} brokers={brokers}
+          onAdd={onAdd}
+          onRealizedChanged={loadRealized}
+          onThesisSaved={loadThesisCodes} />
+      </section>
+    )
   }
 
   return (
@@ -204,13 +242,31 @@ export default function UnifiedPortfolio({ holdings, onEdit, onHistory, onAdd, d
       <div className="px-3 md:px-6 py-3 md:py-5 border-b border-border flex flex-col md:flex-row md:flex-wrap md:justify-between md:items-center gap-4 md:gap-8"
         style={{ background: 'linear-gradient(180deg, var(--color-surface-2), var(--color-surface))' }}>
         <div className="flex flex-col gap-3 w-full md:flex-1 md:w-auto min-w-0 md:min-w-[340px]">
-          <div className="flex items-baseline gap-3">
+          <div className="flex items-baseline gap-3 flex-wrap">
             <h2 className="text-[1.0714rem] font-semibold text-text-bright tracking-wide m-0">持仓总览</h2>
             <span className="text-[0.8571rem] text-text-dim">股票 · 基金 · 固定收益 · 现金 · 加密 · 机器人</span>
+            {/* 已实现统计口径: 全部 | 本年(自然年) —— 作用于 总盈亏/已实现(浮动与当日是时点值) */}
+            <div className="flex gap-1 ml-1 self-center">
+              {[['ALL', '全部'], ['YEAR', '本年']].map(([k, l]) => {
+                const on = pnlScope === k
+                return (
+                  <button key={k} onClick={() => setPnlScope(k)}
+                    className="px-2 py-[2px] rounded text-[0.7857rem] cursor-pointer transition-colors"
+                    style={{
+                      border: '1px solid',
+                      borderColor: on ? 'var(--color-accent)' : 'var(--color-border-med)',
+                      color: on ? 'var(--color-accent)' : 'var(--color-text-dim)',
+                      background: on ? 'var(--color-accent)1a' : 'transparent',
+                    }}>
+                    {l}
+                  </button>
+                )
+              })}
+            </div>
           </div>
           {isEmpty
             ? <div className="text-text-dim text-[0.9286rem] py-2">还没有持仓,点击下方「+ 添加」开始</div>
-            : <SummaryStrip agg={agg} realized={realized} todayPnl={todayPnl} scope={filter} />
+            : <SummaryStrip agg={agg} realized={realized} todayPnl={todayPnl} pnlScope={pnlScope} />
           }
         </div>
         {!isEmpty && <AllocationDonut groups={agg.groups} totalMv={agg.totalMv} />}
@@ -266,6 +322,7 @@ export default function UnifiedPortfolio({ holdings, onEdit, onHistory, onAdd, d
           <div className="text-right">市值</div>
           <div className="text-right licai-md-only">成本</div>
           <div className="text-right">浮动盈亏</div>
+          <div className="text-right">已实现盈亏</div>
           <div className="text-right">今日</div>
           <div className="text-right licai-md-only">占比</div>
           <div className="text-left pl-2">操作</div>
@@ -302,6 +359,10 @@ export default function UnifiedPortfolio({ holdings, onEdit, onHistory, onAdd, d
               <div className={`text-right font-mono ${priceColor(g.pnl)}`}>
                 {g.pnl >= 0 ? '+' : ''}{fmtMoney(g.pnl)}
                 <span className="text-[0.7857rem] opacity-80 ml-1.5">({fmtPct(g.pnlPct)})</span>
+              </div>
+              {/* 已实现盈亏汇总: 与行内 realizedOf 同口径 */}
+              <div className={`text-right font-mono ${priceColor(realizedSum(items))}`}>
+                {Math.abs(realizedSum(items)) > 0.5 ? (realizedSum(items) >= 0 ? '+' : '') + fmtMoney(realizedSum(items)) : ''}
               </div>
               {/* 今日栏汇总: 与浮动盈亏同构, 口径同 model.js 的 g.todayPnl(T+1 闭市/净值滞后已剔除) */}
               <div className="text-right font-mono">
@@ -359,6 +420,9 @@ export default function UnifiedPortfolio({ holdings, onEdit, onHistory, onAdd, d
                           <div className={`text-right font-mono ${priceColor(cl.pnl)}`}>
                             {cl.pnl >= 0 ? '+' : ''}{fmtMoney(cl.pnl)}
                           </div>
+                          <div className={`text-right font-mono ${priceColor(realizedSum(cl.items))}`}>
+                            {Math.abs(realizedSum(cl.items)) > 0.5 ? (realizedSum(cl.items) >= 0 ? '+' : '') + fmtMoney(realizedSum(cl.items)) : ''}
+                          </div>
                           <div className="text-right font-mono">
                             <span className={priceColor(cl.todayPnl)}>
                               {cl.todayPnl >= 0 ? '+' : ''}{fmtMoney(cl.todayPnl)}
@@ -405,6 +469,9 @@ export default function UnifiedPortfolio({ holdings, onEdit, onHistory, onAdd, d
                           <div className="licai-md-only" />
                           <div className={`text-right font-mono ${priceColor(cl.pnl)}`}>
                             {cl.pnl >= 0 ? '+' : ''}{fmtMoney(cl.pnl)}
+                          </div>
+                          <div className={`text-right font-mono ${priceColor(realizedSum(cl.items))}`}>
+                            {Math.abs(realizedSum(cl.items)) > 0.5 ? (realizedSum(cl.items) >= 0 ? '+' : '') + fmtMoney(realizedSum(cl.items)) : ''}
                           </div>
                           <div className="text-right font-mono">
                             <span className={priceColor(cl.todayPnl)}>

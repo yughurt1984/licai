@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from models import HoldingCreate, HoldingUpdate, HoldingResponse
 from database import (
     get_all_holdings, get_holding, add_holding, update_holding, delete_holding,
+    upsert_symbol_contract_meta,
     get_position_actions, add_position_action, update_position_action, delete_position_action,
     list_brokers, get_futures_product,
     get_assets_classify_row, is_derivative_kind, main_assets_type_of,
@@ -32,25 +33,17 @@ def _uid() -> int:
 router = APIRouter(prefix="/api/portfolio", tags=["portfolio"])
 
 
-async def _broker_stock_fee(broker_name):
-    """按券商 name 返回 (股票佣金费率, 最低); 找不到→(None, None) 用模块内置默认费率。"""
-    if not broker_name:
-        return (None, None)
-    brokers = await list_brokers()
-    b = next((x for x in brokers if x["name"] == broker_name), None)
-    if b is None:
-        return (None, None)
-    return (b["stock_rate"], b["stock_min"])
-
-
 class ActionCreate(BaseModel):
-    action_type: str  # BUY / SELL / ADD / REDUCE / DIVIDEND / BONUS / SPLIT / OPEN(期货期权开仓) / CLOSE(平仓)
+    action_type: str  # 统一取值: OPEN/开仓 CLOSE/平仓 DIVIDEND/股息 STOCK_DIVIDEND/送股
+                      # STOCK_SPLIT/拆股 REVERSE_SPLIT/合股 EXERCISE/行权(期权)
+                      # (旧值 BUY/SELL/ADD/REDUCE/BONUS/SPLIT 已迁移, 入参兜底兼容)
     price: float
     shares: float   # 美股可碎股; A 股/港股由 _check_shares 校验为整数
     trade_date: Optional[str] = None  # YYYY-MM-DD
     trade_time: Optional[str] = None  # HH:MM 成交时刻(可选, 留空则用录入时间)
     note: Optional[str] = ""
     fee: Optional[float] = None    # 手续费覆盖(原币: A 股人民币、港股港元、美股美元); None 让后端按券商费率自动算
+    tax: Optional[float] = None    # 税(印花税/分红预扣税, 与 fee 分列满足统计); None = 手填或后续补
     broker: Optional[str] = None   # 本笔券商(可选, 留空=无)
     fx_rate: Optional[float] = None  # 港美股成交日汇率(每 1 原币折人民币), 按结单填; 不填按成交日自动取
     direction: Optional[str] = None  # 期货/期权: LONG | SHORT (OPEN/CLOSE 必带)
@@ -67,6 +60,8 @@ class ActionUpdate(BaseModel):
     note: Optional[str] = None
     fee: Optional[float] = None
     fee_set: bool = False           # 显式标记"我要改 fee" (用于区分 fee=None=清空 还是 不动)
+    tax: Optional[float] = None
+    tax_set: bool = False           # 显式标记"我要改 tax"(与 fee 同模式)
     broker: Optional[str] = None    # 本笔券商; None=不动, ""=清空(无), 名称=设值
     fx_rate: Optional[float] = None  # 港美股成交日汇率; None=不动(改了日期则按新日期重取), 0=按日期重取, 正数=设值
 
@@ -78,12 +73,41 @@ async def _broker_fee_resolver():
 
 
 async def _attach_auto_fees(actions: list, stock_code: str, holding_broker, resolve=None, fee_overrides=None):
-    """给每笔流水按自己的 broker(没有则用持仓券商)预算自动手续费 → a['_auto_fee']。
-    实现在 position_ledger.attach_auto_fees(按委托合并最低佣金、港美股按券商收费方案)。"""
+    """给每笔流水挂 _auto_fee / _auto_tax, 统一走 market_fees。"""
     from services.position_ledger import attach_auto_fees
-    if fee_overrides is None:
-        return await attach_auto_fees(actions, stock_code, holding_broker, resolve)
-    return await attach_auto_fees(actions, stock_code, holding_broker, resolve, fee_overrides)
+    return await attach_auto_fees(actions, stock_code, holding_broker, resolve)
+
+
+async def _auto_fee_tax(stock_code: str, action_type: str, price: float, shares: float,
+                        broker: str | None, trade_date: str | None,
+                        direction: str = "LONG", option_type: str | None = None,
+                        sub: str | None = None) -> tuple[float, float]:
+    """新流水的 fee/tax 自动值; 手填字段为 None 时回写。费率只来自用户券商档案。"""
+    from services.position_ledger import broker_fee_resolver, _foreign_market, _asset_meta_of_codes
+    code = str(stock_code or "").upper()
+    meta = (await _asset_meta_of_codes([code])).get(code) or {}
+    sub = sub or meta.get("sub")
+    market = _foreign_market(code)
+    is_option = bool(option_type) or "option" in str(sub or "")
+    is_etf = any(k in str(sub or "") for k in ("etf", "lof", "reits")) or stockCodeIsEtf(code)
+    if not market and is_option and not is_etf:
+        is_etf = False
+    try:
+        ex = (await exchanges_of_codes([code])).get(code, "") if not market else ""
+    except Exception:
+        ex = ""
+    t = str(action_type or "").upper()
+    short = str(direction or "").upper() == "SHORT"
+    side = "sell" if ((t in ("CLOSE", "SELL", "REDUCE", "EXERCISE")) != short) else "buy"
+    if t in ("OPEN", "BUY", "ADD") and short:
+        side = "sell"
+    resolve = await broker_fee_resolver()
+    q = resolve(broker or None, market=market, is_option=is_option, is_etf=is_etf,
+                exchange=ex, sub=sub, side=side,
+                amount=float(price or 0) * float(shares or 0), shares=float(shares or 0),
+                contracts=float(shares or 0) if is_option else 0,
+                day=str(trade_date or "")[:10])
+    return q.fee, q.tax
 
 
 async def _trade_fx(stock_code: str, trade_date, given=None):
@@ -100,14 +124,15 @@ async def _trade_fx(stock_code: str, trade_date, given=None):
 def _current_segment_brokers(actions: list, default_broker) -> list:
     """当前持仓段(最后一次清仓之后)实际用到的券商集合。
     每笔 broker 为空则回退持仓默认。用于主行显示真实券商, 而非陈旧的持仓级标签。"""
-    acq, red = {"BUY", "ADD", "BONUS"}, {"SELL", "REDUCE"}
+    acq, red = ({"OPEN", "STOCK_DIVIDEND", "BUY", "ADD", "BONUS"},    # 后两个为旧值兜底
+                {"CLOSE", "EXERCISE", "SELL", "REDUCE"})
     sa = sorted(actions, key=lambda a: (a.get("trade_date") or a.get("created_at") or "", a.get("id") or 0))
     seg_start, sh = 0, 0
     for i, a in enumerate(sa):
         t = a.get("action_type")
         if t in acq:
             sh += float(a.get("shares") or 0)
-        elif t == "SPLIT":
+        elif t in ("SPLIT", "STOCK_SPLIT", "REVERSE_SPLIT"):
             from services.position_ledger import split_ratio
             sh = sh * (split_ratio(a) or 1)
         elif t in red:
@@ -148,15 +173,28 @@ async def _recompute_holding(stock_code: str, direction: str | None = None):
     # 兜底行可能带方向(股票也是 LONG): 按行的**真实方向**过滤流水并更新, 否则
     # update_housing/_direction=None 匹配不到 LONG 行, 持仓行永远停在建仓值(实测踩过)。
     direction_eff = (h or {}).get("direction") or direction
+    # 历史遗留的 NULL 方向行: norm 层把它读成 LONG, 但库里是 NULL —— update 的 WHERE
+    # 按库值匹配, 传 'LONG'(→1) 会静默落空(实测踩过)。查库值: 全 NULL 的行用 None 匹配。
+    from database import get_db, direction_to_db
+    _db = await get_db()
+    try:
+        _cur = await _db.execute(
+            "SELECT direction FROM holdings WHERE user_id = ? AND code = ?", (_uid(), stock_code))
+        raw_dirs = [r[0] for r in await _cur.fetchall()]
+    finally:
+        await _db.close()
+    update_dir = direction_eff
+    if raw_dirs and direction_to_db(direction_eff) is not None and all(d is None for d in raw_dirs):
+        update_dir = None                     # 旧行(NULL) + 'LONG' 更新 → 用 NULL 匹配
     actions = _actions_for_direction(actions, direction_eff)
     hb = (h or {}).get("broker")
     state = await ledger_state(stock_code, actions, hb)   # 每笔按各自券商费率
     if state["shares"] > 0:
         await update_holding(stock_code, shares=state["shares"], cost_price=state["cost_price"],
-                             _direction=direction_eff)
+                             _direction=update_dir)
     else:
         # No shares left — keep holding row but set shares=0
-        await update_holding(stock_code, shares=0, cost_price=0, _direction=direction_eff)
+        await update_holding(stock_code, shares=0, cost_price=0, _direction=update_dir)
     try:
         from services.position_ledger import rebuild_realized_events
         await rebuild_realized_events(stock_code)
@@ -202,7 +240,7 @@ async def list_holdings() -> list[HoldingResponse]:
 
     fee_resolve = await _broker_fee_resolver()       # 券商费率解析器(一次性, 全持仓共用)
     from database import get_config
-    fee_overrides = await get_config("fee_schedules")
+    fee_overrides = None  # 旧覆盖配置已废弃: 费率只来自用户券商档案
 
     result = []
     for h in holdings:
@@ -259,7 +297,7 @@ async def list_holdings() -> list[HoldingResponse]:
         # 覆盖掉(实测: 浮动盈亏变成 现价×手数 − 成本×乘数×手数, 差一个乘数还丢了空头翻号)。
         is_deriv = is_derivative_kind(h.get("main_assets_type"))
         if is_deriv:
-            mult = float(h.get("contract_multiplier") or 1)
+            mult = float(h.get("trade_amount") or 1)
             lots = float(h["shares"] or 0)
             cost_v = round(float(h["cost_price"] or 0) * mult * lots, 2)
             original_cost_value = cost_v
@@ -366,7 +404,7 @@ async def list_holdings() -> list[HoldingResponse]:
             assets_type_name=h.get("assets_type_name"),
             sub_assets_type_name=h.get("sub_assets_type_name"),
             direction=h.get("direction"),
-            contract_multiplier=h.get("contract_multiplier"),
+            contract_multiplier=h.get("trade_amount"),
             margin_value=margin_value,
             today_valid=quote_today_valid(market, q),
         ))
@@ -375,20 +413,25 @@ async def list_holdings() -> list[HoldingResponse]:
 
 
 @router.get("/realized")
-async def realized_pnl():
+async def realized_pnl(year: int = 0):
     """每只标的已实现盈亏(加权平均口径): realized_events + 现金分红。
 
-    realized_events = 切换日(realized_switch_date, 部署日落 app_config)之后的平仓事件,
-    由流水重放在写路径同步重建(position_action 增删改处), 与流水永远一致; 切换日前
-    的平仓损益按用户决定不回溯。现金分红 = 全历史 DIVIDEND 流水现算(独立收益流,
-    与成本法无关)。浮动盈亏 = 市值 − 成本×份额, 从不含已实现 → 总盈亏 = Σ浮动 + Σ已实现。
+    realized_events = 全部历史平仓事件(自用户首次使用起), 由流水重放在写路径同步
+    重建(position_action 增删改处), 与流水永远一致。现金分红 = DIVIDEND 流水现算
+    (独立收益流, 与成本法无关)。
+    浮动盈亏 = 市值 − 成本×份额, 从不含已实现 → 总盈亏 = Σ浮动 + Σ已实现。
+
+    year=YYYY: 本年口径 —— 平仓事件与分红按 trade_date ≥ YYYY-01-01 过滤(统计口径
+    切换用); 0=全部。
     """
     from database import (get_db, realized_events_by_code, get_all_holdings,
                           get_position_actions, get_config)
-    events_by_code = await realized_events_by_code()
+    since = f"{year}-01-01" if year > 0 else None
+    events_by_code = await realized_events_by_code(since=since)
     holdings_map = {h["stock_code"]: h for h in await get_all_holdings()}
 
-    # 分红: 只重放有 DIVIDEND/INCOME 流水的标的(其余零重放, 列表毫秒级)
+    # 分红: 只重放有 DIVIDEND/INCOME 流水的标的(其余零重放, 列表毫秒级);
+    # 本年口径只喂 trade_date ≥ 年初的分红流水(账本里没有其他动作, income 单独成立)
     db = await get_db()
     try:
         cur = await db.execute(
@@ -399,7 +442,7 @@ async def realized_pnl():
         await db.close()
 
     resolve = await _broker_fee_resolver()
-    fee_overrides = await get_config("fee_schedules")
+    fee_overrides = None  # 旧覆盖配置已废弃: 费率只来自用户券商档案
     from services.market_data import code_currency, get_stock_name
     from services.position_ledger import ledger_state as _ls
 
@@ -407,6 +450,10 @@ async def realized_pnl():
     for code in div_codes:
         try:
             acts = await get_position_actions(code, limit=1000)
+            if since:
+                acts = [a for a in acts
+                        if (a.get("action_type") or "").upper() in ("DIVIDEND", "INCOME")
+                        and (a.get("trade_date") or "") >= since]
             h0 = holdings_map.get(code) or {}
             st = await _ls(code, acts, h0.get("broker"), resolve=resolve, fee_overrides=fee_overrides)
             incomes[code] = (float(st.get("income_realized") or 0),
@@ -474,7 +521,7 @@ async def trade_review():
     from database import get_config
     from services.market_data import code_currency as _code_cur
     resolve = await _broker_fee_resolver()
-    fee_overrides = await get_config("fee_schedules")
+    fee_overrides = None  # 旧覆盖配置已废弃: 费率只来自用户券商档案
     stats = []
     for code in codes:
         all_acts = await get_position_actions(code, limit=500)
@@ -497,7 +544,7 @@ async def trade_review():
                 at = (a.get("action_type") or "").upper()
                 if d == "SHORT":
                     # 空头账本按真实交易方向数: 卖出开仓 / 买入平仓
-                    k = "sell" if at == "OPEN" else ("buy" if at == "CLOSE" else None)
+                    k = "sell" if at == "OPEN" else ("buy" if at in ("CLOSE", "EXERCISE") else None)
                 else:
                     k = "buy" if at in ACQUIRE else ("sell" if at in RELEASE else None)
                 if not k or float(a.get("price") or 0) <= 0:
@@ -622,7 +669,8 @@ async def trade_journal(limit: int = 80):
         # 港美股拆合股: 拆分前的成交价÷比例、股数×比例, 与现价同标度(否则 1 拆 4 前的买入显示 -75%)
         from services.position_ledger import split_ratio
         _splits = [((x.get("trade_date") or "")[:10], split_ratio(x)) for x in _acts
-                   if (x.get("action_type") or "").upper() == "SPLIT" and split_ratio(x) > 0]
+                   if (x.get("action_type") or "").upper() in ("SPLIT", "STOCK_SPLIT", "REVERSE_SPLIT")
+                   and split_ratio(x) > 0]
         for a in _acts:
             t = (a.get("action_type") or "").upper()
             kind = "buy" if t in ACQUIRE else ("sell" if t in RELEASE else None)
@@ -799,9 +847,7 @@ async def trade_review_ai(period: str = "all", force: int = 0):
             "\"market_fit\":\"你今天操作与今日市场风格/主线的客观对照(无市场画像时留空)\", "
             "\"narrative\":\"1-2段复盘正文\"}。只输出 JSON。"
         )
-        if market_ctx:
-            system_prompt += ("附了【今日市场画像】时, 客观对照'他今天买/卖的方向 vs 今天市场在奖励的风格与主线板块'是否合拍"
-                              "(如市场奖励赛道趋势他却追小盘妖股, 或他买的正好在今日主线上), 写进 market_fit 字段; 这是客观对照不是操作建议。")
+        # market_fit: 今日市场画像已随 market_review 删除而移除, 字段留给 LLM 按当日盘面自评(无画像则留空)
         user_prompt = f"复盘我{label}的交易:\n\n{data_block}"
         try:
             raw = await asyncio.to_thread(llm_client.call_claude, user_prompt, system_prompt, "claude-opus-5-5", 1800)
@@ -1202,7 +1248,8 @@ async def benchmark_compare(symbol: str = "sh000300", days: int = 0):
         fx_split_after: dict[str, float] = {}   # 港美股截止日之后的拆合股: 份额折到前复权价的现行标度
         for a in all_actions:
             c0 = a.get("stock_code") or ""
-            if (a.get("action_type") or "") == "SPLIT" and _is_fx(c0) and split_ratio(a) > 0 \
+            if (a.get("action_type") or "") in ("SPLIT", "STOCK_SPLIT", "REVERSE_SPLIT") \
+                    and _is_fx(c0) and split_ratio(a) > 0 \
                     and (a.get("trade_date") or "") >= cutoff:
                 fx_split_after[c0] = fx_split_after.get(c0, 1.0) * split_ratio(a)
         for a in prior:
@@ -1213,7 +1260,7 @@ async def benchmark_compare(symbol: str = "sh000300", days: int = 0):
                 pos[c0] = pos.get(c0, 0) + s0
             elif t0 in RELEASE:
                 pos[c0] = pos.get(c0, 0) - s0
-            elif t0 == "SPLIT" and _is_fx(c0) and split_ratio(a) > 0:
+            elif t0 in ("SPLIT", "STOCK_SPLIT", "REVERSE_SPLIT") and _is_fx(c0) and split_ratio(a) > 0:
                 pos[c0] = pos.get(c0, 0) * split_ratio(a)
         for c0, sh0 in pos.items():
             if sh0 <= 0:
@@ -1421,49 +1468,26 @@ async def products_search(q: str = "", kind: str = "fut", sub: str = ""):
 @router.get("/fee-estimate")
 async def fee_estimate(stock_code: str, price: float, shares: float,
                        broker: str = "", action: str = "BUY", trade_date: str = "", kind: str = ""):
-    """按费率配置预估一笔交易的手续费(CNY)。添加持仓页实时算默认税费, 个人中心试算也用它。
-
-    A股/ETF: 佣金按**所选券商**(个人中心配的费率档案; 未选→内置默认费率→再兜底 config 常量)
-    + 过户费 + 经手费/证管费; 印花税只在卖出侧。kind=etf 用 ETF 费率档。
-    港美股: 按券商收费方案(默认盈立)算。前端拿到后填进可编辑的税费框, 用户可覆盖。
-    """
-    from services.position_ledger import estimate_trade_fee
-    from services.market_data import normalize_stock_code
-    from database import get_config, list_brokers
-    fee_overrides = await get_config("fee_schedules")
+    """统一费用引擎预览: 按用户券商档案费率档返回 fee / tax 拆分(原币)。"""
+    from services.position_ledger import broker_fee_resolver, _foreign_market
+    from database import exchanges_of_codes
     full = str(stock_code or "").upper()
-    c_rate = c_min = None
-    if not full.startswith(("HK.", "US.")):
-        # A股/ETF: 按券商档案取费率; ETF 用 etf_ 档。
-        # estimate_trade_fee 只认裸 6 位码, 用 split_stock_code 解析(兼容 600406.SH 新格式)。
-        from services.market_data import split_stock_code
-        bare = split_stock_code(full)[1]
-        use_etf = (kind or "").lower() == "etf" or stockCodeIsEtf(full)
-        brokers = await list_brokers()
-        b = next((x for x in brokers if x["name"] == broker), None) if broker else None
-        if b:
-            if use_etf:
-                # 基金费率可空: 空 = 同股票费率
-                c_rate = b["etf_rate"] if b.get("etf_rate") is not None else b["stock_rate"]
-                c_min = b["etf_min"] if b.get("etf_min") is not None else b["stock_min"]
-                c_unit = b.get("etf_unit") or "%"
-            else:
-                c_rate = b["stock_rate"]
-                c_min = b["stock_min"]
-                c_unit = b.get("stock_unit") or "%"
-            # 单位为 % 时费率按百分数存(0.025 = 0.025%), 估算需折成小数
-            if c_unit == "%":
-                c_rate = c_rate / 100.0
-        stock_code = bare
+    mkt = _foreign_market(full)
+    k = (kind or "").lower()
+    is_option = k in ("option", "opt") or "OPTION" in full
+    is_etf = k == "etf" or stockCodeIsEtf(full)
+    ex = (await exchanges_of_codes([full])).get(full, "") if not mkt else ""
+    resolve = await broker_fee_resolver()
     try:
-        fee = estimate_trade_fee(
-            action.upper(), price, shares, stock_code=stock_code,
-            commission_rate=c_rate, commission_min=c_min,
-            broker=broker or None, trade_date=trade_date or None,
-            fee_overrides=fee_overrides)
-        return {"fee": round(float(fee or 0), 4)}
+        q = resolve(
+            broker or None, market=mkt, is_option=is_option, is_etf=is_etf,
+            exchange=ex, side="sell" if action.upper() in ("SELL", "CLOSE") else "buy",
+            amount=float(price or 0) * float(shares or 0), shares=float(shares or 0),
+            contracts=float(shares or 0) if is_option else 0,
+            day=str(trade_date or "")[:10])
+        return {"fee": q.fee, "tax": q.tax, "fee_parts": q.fee_parts, "tax_parts": q.tax_parts}
     except Exception as e:
-        return {"fee": None, "error": str(e)}
+        return {"fee": None, "tax": None, "error": str(e)}
 
 
 def stockCodeIsEtf(code: str) -> bool:
@@ -1492,17 +1516,17 @@ async def create_holding(data: HoldingCreate):
             raise HTTPException(400, "手数必须大于 0")
         direction = data.direction.upper()
         mult = float(data.contract_multiplier)
-        holding_mult = mult
+        holding_mult = int(mult)
     else:
         stock_code = normalize_stock_code(data.stock_code)
-        # 股票做多/做空(参考期货模式): SHORT = 空头行(direction=SHORT/0), LONG/不填 = 多头行
-        # (direction=LONG/1)。两者都走 OPEN/CLOSE + direction, 账本按 direction 镜像(空头负价技巧
+        # 股票做多/做空(参考期货模式): SHORT = 空头行(direction=SHORT), LONG/不填 = 多头行
+        # (direction=LONG)。两者都走 OPEN/CLOSE + direction, 账本按 direction 镜像(空头负价技巧
         # 自动算对空头盈亏), 同代码多空各一行、各算各的账。乘数是衍生品概念, 流水层股票落 NULL(=非衍生品);
-        # 持仓层每手乘数恒为 1, 呼应 holdings 表 contract_multiplier DEFAULT 1。
+        # 持仓层 trade_amount 用 1 作为无乘数标的的展示占位。
         _dir = (data.direction or "").upper()
         direction = "SHORT" if _dir == "SHORT" else "LONG"
         mult = None                       # 流水层(position_actions): 股票非衍生品 → NULL
-        holding_mult = 1.0                # 持仓层(holdings): 股票每手乘数恒为 1
+        holding_mult = 1                  # 持仓层(holdings.trade_amount): SMALLINT, 股票占位 1
         _check_shares(stock_code, data.shares,
                       allow_fraction=await _nav_valued(data.sub_assets_type))   # nav 型基金份额允许小数
         if direction == "SHORT" and not (data.shares and float(data.shares) > 0):
@@ -1555,17 +1579,19 @@ async def create_holding(data: HoldingCreate):
     #    sub_assets_type: 表单所选资产小类落库(分类统一命名归口 assets_classify)
     if existing:
         await update_holding(stock_code, _direction=direction, stock_name=name,
-                             contract_multiplier=holding_mult, main_assets_type=main_at,
-                             sub_assets_type=sat,
-                             **({"strike_price": data.strike_price} if data.strike_price is not None else {}),
-                             **({"coupon_rate": data.coupon_rate} if data.coupon_rate is not None else {}),
-                             **({"maturity_date": data.maturity_date} if data.maturity_date is not None else {}))
+                             trade_amount=holding_mult, main_assets_type=main_at,
+                             sub_assets_type=sat, option_type=opt_type)
     else:
         await add_holding(stock_code, name, data.shares, data.cost_price,
-                          direction=direction, contract_multiplier=holding_mult, main_assets_type=main_at,
-                          sub_assets_type=sat, purchase_date=data.trade_date,
-                          strike_price=data.strike_price, option_type=opt_type,
-                          coupon_rate=data.coupon_rate, maturity_date=data.maturity_date)
+                          direction=direction, trade_amount=holding_mult, main_assets_type=main_at,
+                          sub_assets_type=sat, trade_at=data.trade_date, option_type=opt_type)
+    # 合约/固收固定属性归 symbol_dict; holdings 只记持仓状态。
+    if (data.strike_price is not None or data.coupon_rate is not None
+            or data.maturity_date is not None):
+        await upsert_symbol_contract_meta(
+            stock_code, strike_price=data.strike_price,
+            yield_rate=data.coupon_rate, expire_date=data.maturity_date,
+            sub_assets_type=sat)
     # 1b) 如果前端传了券商, 在 recompute 之前写入, 这样 _recompute_holding 能用正确的费率
     if data.broker:
         await update_holding(stock_code, broker=data.broker, _direction=direction)
@@ -1573,13 +1599,22 @@ async def create_holding(data: HoldingCreate):
     #    账本按 direction 镜像(空头负价技巧算盈亏)。必须带 direction, 同代码多空两行各算各的账。
     note = "re-entry (auto)" if existing else "initial (auto)"
     _fx = await _trade_fx(stock_code, data.trade_date, data.fx_rate) if not is_deriv else None
+    _fee, _tax = data.fee, data.tax
+    if _fee is None or _tax is None:
+        _af, _at = await _auto_fee_tax(
+            stock_code, "OPEN", data.cost_price, data.shares, data.broker,
+            data.trade_date, direction=direction, option_type=opt_type, sub=sat)
+        if _fee is None:
+            _fee = _af
+        if _tax is None:
+            _tax = _at
     await add_position_action(
         stock_code, "OPEN", data.cost_price, data.shares,
         note=note, trade_date=data.trade_date,
         broker=(data.broker or None),
-        fx_rate=_fx, fee=data.fee,
+        fx_rate=_fx, fee=_fee, tax=_tax,
         direction=direction, contract_multiplier=mult,
-        option_type=opt_type,
+        option_type=opt_type, name=name,
     )
     await _recompute_holding(stock_code, direction=direction)
     return {"message": "开仓成功", "stock_code": stock_code, "stock_name": name}
@@ -1605,14 +1640,15 @@ async def modify_holding(stock_code: str, data: HoldingUpdate, direction: str = 
         kwargs["cost_price"] = data.cost_price
     if data.broker is not None:
         kwargs["broker"] = data.broker
-    if data.strike_price is not None:     # 期权: 行权价(合约固定属性)
-        kwargs["strike_price"] = data.strike_price
-    if data.coupon_rate is not None:      # 固收: 票面利率/业绩基准
-        kwargs["coupon_rate"] = data.coupon_rate
-    if data.maturity_date is not None:    # 固收: 到期日
-        kwargs["maturity_date"] = data.maturity_date
-
     await update_holding(stock_code, _direction=existing.get("direction"), **kwargs)
+
+    # 行权价/收益率/到期日是合约固定属性, 已归 symbol_dict 而非 holdings。
+    if (data.strike_price is not None or data.coupon_rate is not None
+            or data.maturity_date is not None):
+        await upsert_symbol_contract_meta(
+            stock_code, strike_price=data.strike_price,
+            yield_rate=data.coupon_rate, expire_date=data.maturity_date,
+            sub_assets_type=existing.get("sub_assets_type"))
     return {"message": "更新成功"}
 
 
@@ -1765,10 +1801,12 @@ async def list_actions(stock_code: str, direction: str = None):
     stock_code = normalize_stock_code(stock_code)
     from database import resolve_action_time
     actions = await get_position_actions(stock_code, limit=500)
-    _direction = (direction or "").upper() or None
+    # 未传 direction 时回退持仓行的方向 —— 流水现在统一带方向标签(股票也是 LONG),
+    # 不过滤/过滤错方向都会得到空列表(裸调用实测踩过)。
+    h = await get_holding(stock_code)
+    _direction = (direction or "").upper() or ((h or {}).get("direction") or None)
     actions = _actions_for_direction(actions, _direction)
     is_a = stock_code and not stock_code.upper().startswith(("HK.", "US."))
-    h = await get_holding(stock_code)
     hb = (h or {}).get("broker")   # 持仓未设券商则 None(无); 费率估算回退内置默认
     resolve = await _broker_fee_resolver()
     # 估算费用走 _attach_auto_fees(内部按「委托单」合并 5 元最低佣金再分摊)。
@@ -1800,10 +1838,10 @@ async def create_action(stock_code: str, data: ActionCreate):
     解套计划/加仓子弹池已退役: BUY/ADD 不再自动撮合 pending tranche,
     历史 tranche 数据冻结保留, 新 action 一律不写 tranche_id.
     """
-    is_open_close = (data.action_type or "").upper() in ("OPEN", "CLOSE")
+    is_open_close = (data.action_type or "").upper() in ("OPEN", "CLOSE", "EXERCISE")
     _direction = (data.direction or "").upper() or None
     if is_open_close and not _direction:
-        raise HTTPException(400, "期货/期权的开仓/平仓必须带方向(多/空)")
+        raise HTTPException(400, "期货/期权的开仓/平仓/行权必须带方向(多/空)")
     holding = await get_holding(stock_code, direction=_direction)
     if not holding:
         # direction 未带(普通买卖)时兜底任意一行 —— 命中后**继承该行的方向**落库:
@@ -1822,11 +1860,22 @@ async def create_action(stock_code: str, data: ActionCreate):
     if not is_open_close:
         _check_shares(stock_code, data.shares,
                       allow_fraction=await _nav_valued(holding.get("sub_assets_type")))
-    is_split = (data.action_type or "").upper() == "SPLIT"
+    is_split = (data.action_type or "").upper() in ("SPLIT", "STOCK_SPLIT", "REVERSE_SPLIT")
     if is_split and not (data.price and data.price > 0):
         raise HTTPException(400, "拆合股请在价格栏填比例(新股数/旧股数): 1 拆 4 填 4, 10 合 1 填 0.1")
     mult = (data.contract_multiplier
-            or (holding.get("contract_multiplier") if is_open_close else None))
+            or (holding.get("trade_amount") if is_open_close else None))
+    _fee, _tax = data.fee, data.tax
+    if not is_split and (_fee is None or _tax is None):
+        _af, _at = await _auto_fee_tax(
+            stock_code, data.action_type, data.price, data.shares, data.broker,
+            data.trade_date, direction=_direction,
+            option_type=(data.option_type or "").upper() or None,
+            sub=holding.get("sub_assets_type"))
+        if _fee is None:
+            _fee = _af
+        if _tax is None:
+            _tax = _at
     await add_position_action(
         stock_code=stock_code,
         action_type=data.action_type,
@@ -1834,7 +1883,8 @@ async def create_action(stock_code: str, data: ActionCreate):
         shares=0 if is_split else data.shares,
         trade_date=data.trade_date,
         note=data.note or "",
-        fee=data.fee,
+        fee=_fee,
+        tax=_tax,
         trade_time=(data.trade_time or None),
         broker=(data.broker or None),
         fx_rate=None if is_split else await _trade_fx(stock_code, data.trade_date, data.fx_rate),
@@ -1843,6 +1893,7 @@ async def create_action(stock_code: str, data: ActionCreate):
         direction=_direction,
         contract_multiplier=mult if (is_open_close and not is_short_stock) else None,
         option_type=(data.option_type or "").upper() if data.option_type else None,
+        name=(holding or {}).get("stock_name"),
     )
     await _recompute_holding(stock_code, direction=_direction)
     return {"message": "记录已添加"}
@@ -1856,7 +1907,11 @@ async def modify_action(action_id: int, data: ActionUpdate):
     from database import get_db
     db = await get_db()
     try:
-        cursor = await db.execute("SELECT *, code AS stock_code FROM position_actions WHERE id = ? AND user_id = ?", (action_id, _uid()))
+        cursor = await db.execute(
+            "SELECT *, code AS stock_code, "
+            "left(trade_at::text, 10) AS trade_date, "
+            "to_char(trade_at, 'HH24:MI:SS') AS trade_time "
+            "FROM position_actions WHERE id = ? AND user_id = ?", (action_id, _uid()))
         old = await cursor.fetchone()
     finally:
         await db.close()
@@ -1864,7 +1919,7 @@ async def modify_action(action_id: int, data: ActionUpdate):
     if old:
         _check_shares(old.get("stock_code") or "", data.shares)
     fx_new = None
-    if old and (data.action_type or old.get("action_type") or "").upper() != "SPLIT":
+    if old and (data.action_type or old.get("action_type") or "").upper() not in ("SPLIT", "STOCK_SPLIT", "REVERSE_SPLIT"):
         day = data.trade_date or old.get("trade_date") or str(old.get("created_at") or "")[:10]
         if data.fx_rate is not None and data.fx_rate > 0:
             fx_new = data.fx_rate
@@ -1880,6 +1935,7 @@ async def modify_action(action_id: int, data: ActionUpdate):
         note=data.note,
         fee=data.fee,
         fee_explicit=data.fee_set,
+        tax=data.tax,
         trade_time=data.trade_time,
         broker=data.broker,
         fx_rate=fx_new,

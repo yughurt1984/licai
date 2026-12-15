@@ -35,7 +35,7 @@ from database import save_symbol_dict
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
-# ths exchange_code(全名) → symbol_dict.suffix(标准后缀)
+# ths exchange_code(全名) → ths 市场后缀(仅用于现算 exchange_mic, 不再落 symbol_dict.suffix)
 EXCHANGE_SUFFIX_MAP = {
     "CFFEX": "CFE",
     "CZCE": "CZC",
@@ -49,8 +49,9 @@ EXCHANGE_SUFFIX_MAP = {
 KIND_SUB = {"futures": "cn_futures", "options": "cn_options"}
 
 
-def _map_rows(kind: str, items: list[dict]) -> list[tuple]:
-    """ths varieties 原始列表 → save_symbol_dict 的 8 元组列表。"""
+async def _map_rows(kind: str, items: list[dict]) -> list[tuple]:
+    """ths varieties 原始列表 → save_symbol_dict 的 8 元组列表(第5位=exchange_mic)。"""
+    from services.exchange_map import suffix_to_mic
     sub = KIND_SUB[kind]
     rows, skipped = [], 0
     for v in items:
@@ -61,15 +62,20 @@ def _map_rows(kind: str, items: list[dict]) -> list[tuple]:
             logger.warning(f"[{kind}] 跳过缺 variety_code/exchange_code 的记录: {v}")
             skipped += 1
             continue
-        suffix = EXCHANGE_SUFFIX_MAP.get(ex)
-        if suffix is None:
+        market_suffix = EXCHANGE_SUFFIX_MAP.get(ex)
+        if market_suffix is None:
             logger.warning(f"[{kind}] 跳过未知交易所 {ex} variety={variety_code}")
+            skipped += 1
+            continue
+        mic = await suffix_to_mic(market_suffix)
+        if not mic:
+            logger.warning(f"[{kind}] 交易所 {ex} 未映射到 exchange.mic, variety={variety_code}")
             skipped += 1
             continue
         trade_amount = v.get("trade_amount") or v.get("contract_multiplier")
         margin_rate = v.get("margin_rate")
-        # 8 元组: (code, name, ticker, sub_assets_type, suffix, trade_amount, margin_rate, data_source)
-        rows.append((variety_code, name, variety_code, sub, suffix, trade_amount, margin_rate, "ths"))
+        # 8 元组: (code, name, ticker, sub_assets_type, exchange_mic, trade_amount, margin_rate, data_source)
+        rows.append((variety_code, name, variety_code, sub, mic, trade_amount, margin_rate, "ths"))
     if skipped:
         logger.info(f"[{kind}] 跳过 {skipped} 条无效记录")
     return rows
@@ -80,7 +86,7 @@ async def _sync_kind(kind: str) -> int:
     if not items:
         logger.warning(f"[{kind}] varieties_list 返回空, 跳过")
         return 0
-    rows = _map_rows(kind, items)
+    rows = await _map_rows(kind, items)
     if not rows:
         return 0
     n = await save_symbol_dict(rows)

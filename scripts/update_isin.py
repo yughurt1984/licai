@@ -28,7 +28,7 @@
 
 分多天手动运行, 不重复/不浪费额度的关键:
   * 进度记在 data/eodhd_id_mapping/progress.json, 记录每个交易所"已拉取到第几条"。
-  * 不指定 --ex 时按 CONFIG_EXCHANGES / symbol_dict 已有 suffix 自动选市场。
+  * 不指定 --ex 时按 CONFIG_EXCHANGES / symbol_dict 标准码段位 自动选市场。
   * 每天只传 --budget(默认 20), 脚本从进度自动续拉, 绝不重拉已拉过的区间。
   * --run 拉完当天额度后立刻把缓存写进 symbol_dict.isin/figi/cusip。
   * 想固化运行方式: 改脚本顶部 CONFIG_ACTION(动作)/ CONFIG_EXCHANGES(市场), 之后直接
@@ -60,7 +60,7 @@ BASE = "https://eodhd.com/api/id-mapping"
 CACHE_DIR = os.path.join(ROOT_DIR, "data", "eodhd_id_mapping")
 PROGRESS_FILE = os.path.join(CACHE_DIR, "progress.json")
 
-# symbol_dict.suffix -> EODHD 交易所代码(用 --probe 确认后按需调整)
+# 标准码段位 -> EODHD 交易所代码(用 --probe 确认后按需调整)
 SUFFIX_TO_EX = {"US": "US", "HK": "HK", "SH": "SHG", "SZ": "SZ"}
 DEFAULT_SUFFIXES = list(SUFFIX_TO_EX.keys())
 PAGE_LIMIT = 1000
@@ -68,7 +68,7 @@ PAGE_LIMIT = 1000
 # ===== 手动运行配置(改这里即可, 之后直接 `python scripts/update_isin.py` 按此运行) =====
 # action: 默认动作; 可选 "probe"/"pull"/"run"/"match"; 设为 None 则仍需命令行指定动作
 #   例: 每次只想拉 SH 并写库 -> CONFIG_ACTION="run"
-# exchanges: 指定要拉的市场(字符串或列表均可); None=自动取 symbol_dict 已有 suffix
+# exchanges: 指定要拉的市场(字符串或列表均可); None=自动取 symbol_dict 标准码段位
 # SHG=上海证券交易所, SZ=深圳证券交易所, US=美股, HK=港股
 #   例: 只跑上海所 -> CONFIG_EXCHANGES="SH" 或 ["SH","SZ"]
 CONFIG_ACTION = "Run"          
@@ -266,7 +266,8 @@ def _index_caches() -> tuple[dict, dict]:
 
 
 async def do_match(force: bool, limit: int, suffixes: list) -> None:
-    """本地匹配: ticker+suffix 重建 EODHD symbol, 回填 isin/figi/cusip(0 API 请求)。"""
+    """本地匹配: ticker+市场段位重建 EODHD symbol, 回填 isin/figi/cusip(0 API 请求)。
+    symbol_dict 已无 suffix: 段位从 code 取, 无点号的品种行走 exchange_mic → EODHD 后缀。"""
     by_symbol, by_ex_ticker = _index_caches()
     if not by_symbol and not by_ex_ticker:
         logger.error("本地缓存为空: 请先 --pull 拉取。")
@@ -277,23 +278,28 @@ async def do_match(force: bool, limit: int, suffixes: list) -> None:
     if not suf:
         logger.warning("match: 未指定任何 suffix, 跳过")
         return
+    from services.exchange_map import resolve_source_code
     db = await get_db()
     try:
-        where = "suffix IN ({})".format(",".join("?" * len(suf)))
-        params = list(suf)
+        sql = "SELECT code, ticker, exchange_mic FROM symbol_dict"
         if not force:
-            where += (" AND (isin IS NULL OR isin='' OR figi IS NULL OR figi='' "
-                      "OR cusip IS NULL OR cusip='')")
-        cur = await db.execute(
-            f"SELECT code, ticker, suffix FROM symbol_dict WHERE {where} ORDER BY code",
-            params)
-        rows = await cur.fetchall()
+            sql += (" WHERE (isin IS NULL OR isin='' OR figi IS NULL OR figi='' "
+                    "OR cusip IS NULL OR cusip='')")
+        sql += " ORDER BY code"
+        cur = await db.execute(sql)
+        rows = [r for r in await cur.fetchall()
+                if (str(r[0]).rsplit(".", 1)[1].upper() if "." in str(r[0] or "") else "") in suf]
         logger.info(f"待匹配行: {len(rows)} (suffix={suf}, all={force})")
 
         updated = 0
         nomatch = 0
         for r in rows:
-            code, ticker, suffix = str(r[0]), str(r[1] or ""), str(r[2] or "").upper()
+            code, ticker, mic = str(r[0]), str(r[1] or ""), r[2]
+            suffix = code.rsplit(".", 1)[1].upper() if "." in code else ""
+            if suffix not in suf and mic:
+                suffix = str(await resolve_source_code(str(mic), "eodhd") or "").upper()
+            if suffix not in suf:
+                continue
             ex_code = SUFFIX_TO_EX.get(suffix, suffix)
             sym_key = f"{ticker}.{ex_code}".upper()
             rec = by_symbol.get(sym_key) or by_ex_ticker.get((ex_code, ticker.upper()))
@@ -318,7 +324,7 @@ async def do_match(force: bool, limit: int, suffixes: list) -> None:
 
 
 async def _resolve_exchanges(ex_arg) -> list:
-    """解析要处理的交易所列表: 显式指定优先; 否则自动取 symbol_dict 已有 suffix。"""
+    """解析要处理的交易所列表: 显式指定优先; 否则自动取 symbol_dict 标准码段位。"""
     if ex_arg:
         if isinstance(ex_arg, str):   # 兼容 CONFIG_EXCHANGES="SH" 这种单字符串写法
             ex_arg = [ex_arg]
@@ -326,7 +332,7 @@ async def _resolve_exchanges(ex_arg) -> list:
     db = await get_db()
     try:
         cur = await db.execute(
-            "SELECT DISTINCT suffix FROM symbol_dict WHERE suffix IS NOT NULL")
+            "SELECT DISTINCT UPPER(NULLIF(split_part(code, '.', 2), '')) FROM symbol_dict")
         rows = await cur.fetchall()
     finally:
         await db.close()
@@ -343,7 +349,7 @@ async def main():
     ap.add_argument("--run", action="store_true", help="拉取并立即匹配写入 symbol_dict(=pull+match)")
     ap.add_argument("--match", action="store_true", help="本地匹配回填(0 请求)")
     ap.add_argument("--ex", nargs="*", default=CONFIG_EXCHANGES,
-                    help="指定市场(如 SH SZ); 默认按 CONFIG_EXCHANGES 或 symbol_dict 已有 suffix")
+                    help="指定市场(如 SH SZ); 默认按 CONFIG_EXCHANGES 或 symbol_dict 标准码段位")
     ap.add_argument("--suffix", nargs="*", default=DEFAULT_SUFFIXES,
                     help="--match 处理的 suffix(默认 US HK SH SZ)")
     ap.add_argument("--budget", type=int, default=20, help="--pull 本次最多请求次数(默认 20)")

@@ -1,14 +1,16 @@
 """Compute current position state from chronological buy/sell actions.
 
 加权平均成本法(2026-11 定稿, 替代 FIFO+综合成本摊薄):
-- BUY / ADD / OPEN → 加权进成本: 累计买入(含买入费)金额 ÷ 累计买入股数
-- SELL / REDUCE / CLOSE → 立即结算已实现 = (卖价−当时均价)×股数−卖出费, 生成事件;
+- OPEN → 加权进成本: 累计买入(含买入费)金额 ÷ 累计买入股数
+- CLOSE / EXERCISE → 立即结算已实现 = (卖价−当时均价)×股数−卖出费, 生成事件;
   **成本价不动**(总成本与份额同减, 均价不变)
-- BONUS → 送股(价 0): 份额增加、金额不变, 均价被动摊低
-- SPLIT → 拆股/合股(港美股): 比例记在 price(新股数/旧股数, >1 拆股、<1 合股), shares 记 0;
-  份额×比例、总成本不动 → 均价自动 ÷比例
+- STOCK_DIVIDEND → 送股(价 0): 份额增加、金额不变, 均价被动摊低
+- STOCK_SPLIT / REVERSE_SPLIT → 拆股/合股(港美股): 比例记在 price(新股数/旧股数, >1 拆股、<1 合股),
+  shares 记 0; 份额×比例、总成本不动 → 均价自动 ÷比例
 - DIVIDEND → 现金分红, 全额进已实现(不动成本, 用户定稿口径)
 - 份额归零 → 成本基准清零, 重新建仓从新买价起算
+
+action_type 统一取值: OPEN/CLOSE/C-DIVIDEND/S-DIVIDEND/STOCK-SPLIT/REVERSE-SPLIT/EXERCISE。
 
 港美股账本是原币, 另并行一套人民币口径: 每笔按自己的 fx_rate(成交日汇率, 没有就用当前汇率)折算,
 已实现的汇兑损益单列(*_cny / realized_fx_pnl 字段)。A 股汇率恒为 1。
@@ -16,8 +18,8 @@
 Derived quantities:
 - shares        : current total shares
 - cost_price    : 加权平均成本价(含买入费, 原币每单位; 卖出不改它)
-- realized_pnl  : Σ 切换日后平仓事件 + 分红(原币口径; *_cny 为人民币)
-- realized_events / realized_events_all : 每笔平仓的事件明细(前者按切换日过滤)
+- realized_pnl  : Σ 全部平仓事件 + 分红(原币口径; *_cny 为人民币)
+- realized_events : 每笔平仓的事件明细(全部历史)
 - weighted_days : capital-weighted holding days (for TVM calculations)
 - lots          : 剩余买入批次 with (shares, price, trade_date)
 """
@@ -27,54 +29,82 @@ from typing import Iterable
 
 from services.market_data import is_a_share
 
-ACQUIRE = {"BUY", "ADD", "BONUS"}     # 买入 / 加仓 / 送股转增 (BONUS price=0 amount=0 只加 shares)
-RELEASE = {"SELL", "REDUCE"}          # 卖出 / 减仓
-INCOME  = {"DIVIDEND"}                # 现金分红 → realized_pnl (不动 lot, 不动 cost_price)
-SPLIT   = "SPLIT"                     # 拆股/合股: 比例见 split_ratio
+ACQUIRE = {"OPEN",                          # 开仓(买入/加仓已统一为 OPEN)
+           "S-DIVIDEND",                    # 送股(价 0 只加 shares, 均价被动摊低)
+           "BUY", "ADD", "BONUS",           # ← 旧值兜底(库已迁移, 仅测试/旧快照仍可能出现)
+           "STOCK_DIVIDEND"}                # ← 旧值兜底
+RELEASE = {"CLOSE", "EXERCISE",            # 平仓 / 行权(期权按行权价了结期权腿)
+           "SELL", "REDUCE"}               # ← 旧值兜底
+INCOME  = {"C-DIVIDEND",                   # 现金股息 → realized_pnl (不动 lot, 不动 cost_price)
+           "DIVIDEND", "INCOME"}           # ← 旧值兜底
+SPLIT_TYPES = {"STOCK-SPLIT", "REVERSE-SPLIT",
+               "STOCK_SPLIT", "REVERSE_SPLIT", "SPLIT"}   # 拆股/合股: 比例见 split_ratio; 旧值兜底
+SPLIT   = "SPLIT"                          # 兼容旧引用: 判断请用 SPLIT_TYPES
 
-# A-share standard transaction fees
-_COMMISSION_RATE = 0.00025  # 万2.5 (user's broker rate)
-_COMMISSION_MIN = 5.0         # ¥5 per trade minimum
-_STAMP_RATE = 0.0005         # 0.05% sell side only (since 2023-08)
-_TRANSFER_RATE = 0.00001     # 过户费 万0.1, 沪深双向都收 (深市 2022-04-29 起也收, 此前仅沪市)
-# 规费 (双向收, 沪深都有)
-_EXCHANGE_HANDLE_RATE = 0.0000341  # 经手费 万0.341 (2025-07-01 起下调)
-_REGULATORY_FEE_RATE  = 0.00002    # 证管费 万0.2 (证监会)
+from services import market_fees
 
 
-def estimate_trade_fee(action_type: str, price: float, shares: float, stock_code: str = "",
-                       commission_rate: float | None = None,
-                       commission_min: float | None = None,
-                       trade_date: str | None = None, broker: str | None = None,
-                       fee_overrides: str | None = None) -> float:
-    """Estimate A-share trading fees (commission + stamp + transfer + regulatory).
+def _legacy_tier(rate, min_fee, unit: str) -> dict:
+    """旧签名(rate/min/unit)→ 费率档 dict; 仅给兼容调用方用。"""
+    return {"commission": rate, "commission_min": min_fee,
+            "commission_unit": unit or "%",
+            "option_commission": rate, "option_unit": unit or "张",
+            "futures_commission": rate, "futures_unit": unit or "笔"}
 
-    Returns total fee in yuan. Used to adjust cost basis to match broker display.
-    commission_rate / commission_min default to the 招商证券 constants when not passed.
-    港美股按 trade_date 当时的规费(SEC/TAF 分段)和 broker 的收费方案算, 不传日期才用今天。
-    """
-    # 非买入/卖出 (DIVIDEND 分红 / BONUS 送股 等) 不收费
+
+def _asset_type_of(code: str, unit: str = "%", is_option: bool = False,
+                   market: str | None = None, is_etf: bool = False) -> str:
+    if is_option:
+        return (market_fees.HK_OPTION if market == "HK" else
+                market_fees.US_OPTION if market == "US" else market_fees.CN_OPTION)
+    if market == "HK":
+        return market_fees.HK_ETF if is_etf else market_fees.HK_STOCK
+    if market == "US":
+        return market_fees.US_ETF if is_etf else market_fees.US_STOCK
+    if str(unit) == "张":
+        return market_fees.CN_OPTION
+    return market_fees.CN_FUND if is_etf else market_fees.A_STOCK
+
+
+def estimate_trade_quote(action_type: str, price: float, shares: float, stock_code: str = "",
+                         commission_rate: float | None = None,
+                         commission_min: float | None = None,
+                         trade_date: str | None = None, broker: str | None = None,
+                         fee_overrides: str | None = None,
+                         commission_unit: str = "%",
+                         apply_statutory: bool | None = None,
+                         tier: dict | None = None, is_etf: bool = False,
+                         exchange: str | None = None) -> market_fees.FeeQuote:
+    """统一费用引擎的兼容入口: 返回 fee/tax 拆分的 FeeQuote(原币)。"""
+    del fee_overrides, apply_statutory, broker  # 旧覆盖配置与开关已废弃
     if action_type not in ACQUIRE and action_type not in RELEASE:
-        return 0.0
+        return market_fees.FeeQuote()
     mkt = _foreign_market(stock_code)
-    if mkt:                                      # 港美股: 原币, 按券商收费方案(默认盈立)
-        from services.market_fees import order_fee, schedules
-        return order_fee(mkt, "sell" if action_type in RELEASE else "buy", price * shares, shares,
-                         str(trade_date or "")[:10] or date.today().isoformat(),
-                         broker=broker, sched=schedules(fee_overrides))
-    if stock_code and not is_a_share(stock_code):
-        return 0.0
-    amount = price * shares
-    if amount <= 0:
-        return 0.0
-    c_rate = _COMMISSION_RATE if commission_rate is None else commission_rate
-    c_min = _COMMISSION_MIN if commission_min is None else commission_min
-    commission = max(amount * c_rate, c_min)
-    stamp = amount * _STAMP_RATE if action_type in RELEASE else 0.0
-    # 过户费沪深双向都收 (函数开头已对非 A 股 return 0; stock_code 为空时默认按 A 股算)
-    transfer = amount * _TRANSFER_RATE
-    regulatory = amount * (_EXCHANGE_HANDLE_RATE + _REGULATORY_FEE_RATE)
-    return commission + stamp + transfer + regulatory
+    if not mkt and stock_code and not is_a_share(stock_code) and str(commission_unit) != "张":
+        return market_fees.FeeQuote()
+    amount = float(price or 0) * float(shares or 0)
+    if amount <= 0 and str(commission_unit) != "张":
+        return market_fees.FeeQuote()
+    asset_type = _asset_type_of(
+        stock_code, commission_unit,
+        is_option=(str(commission_unit) == "张"
+                   or (tier or {}).get("option_commission") is not None),
+        market=mkt, is_etf=is_etf)
+    if asset_type == market_fees.A_STOCK and exchange and (
+            "BJ" in str(exchange).upper() or "XBEI" in str(exchange).upper()):
+        asset_type = market_fees.BJ_STOCK
+    side = "sell" if action_type in RELEASE else "buy"
+    return market_fees.quote_trade(
+        asset_type, side, amount, shares=shares,
+        contracts=shares if str(commission_unit) == "张" else 0,
+        day=str(trade_date or "")[:10] or date.today().isoformat(),
+        tier=tier or _legacy_tier(commission_rate, commission_min, commission_unit),
+        exchange=exchange)
+
+
+def estimate_trade_fee(*args, **kwargs) -> float:
+    """兼容旧调用方: 返回 fee+tax 合计。新代码请用 estimate_trade_quote 拆分入账。"""
+    return estimate_trade_quote(*args, **kwargs).total
 
 
 def _foreign_market(code: str) -> str | None:
@@ -88,7 +118,7 @@ def _foreign_market(code: str) -> str | None:
 
 
 def _order_key(a: dict) -> tuple:
-    """粗分组键: 代码 + 日期 + 方向。**同一张委托的判定不在这儿** —— 组内还要按
+    """粗分组键: 代码 + 日期 + 真实交易方向(资金口径)。**同一张委托的判定不在这儿** —— 组内还要按
     trade_fills.one_order_clusters(同一分钟 + 首尾 ≤4 跳板)再聚一次。
 
     为什么不能只按 代码+日期+方向+成交时刻(这是旧写法): 那样完全不看价格, 于是
@@ -103,65 +133,78 @@ def _order_key(a: dict) -> tuple:
     仍然修不了的方向: 真的分几次下单、而价格恰好落在同一分钟 4 跳板内, 照样会被合掉。
     那一半只有券商交割单里的**合同编号**能判。真实费用可以直接填 action 的 fee 字段覆盖估算。
     """
-    t = (a.get("action_type") or "")
-    side = "A" if t in ACQUIRE else ("R" if t in RELEASE else "?")
-    return (a.get("stock_code") or "", str(a.get("trade_date") or "")[:10], side)
+    return (a.get("stock_code") or "", str(a.get("trade_date") or "")[:10], _trade_side(a))
 
 
-def allocate_trade_fees(actions: list[dict], commission_rate: float | None = None,
-                        commission_min: float | None = None, fee_overrides: str | None = None) -> list[float]:
-    """按「委托单」算佣金最低值, 再按成交额分摊回每一笔。返回与 actions 等长的费用列表。
+def _trade_side(a: dict) -> str:
+    """真实交易方向(资金口径): 多头 OPEN=买入(A)、CLOSE/EXERCISE=卖出(R);
+    空头(卖开买平)相反: OPEN=卖出、CLOSE=买入。其余类型按集合判, 不认识的 '?'(被调用方跳过)。"""
+    t = (a.get("action_type") or "").upper()
+    if t in ("OPEN", "CLOSE", "EXERCISE"):
+        short = str(a.get("direction") or "").upper() == "SHORT"
+        if t == "OPEN":
+            return "R" if short else "A"
+        return "A" if short else "R"
+    return "A" if t in ACQUIRE else ("R" if t in RELEASE else "?")
 
-    印花税/过户费/规费都是按比例收的, 逐笔算不会出错, 只有最低佣金需要合并。
+
+def allocate_trade_fees_ex(actions: list[dict], commission_rate: float | None = None,
+                           commission_min: float | None = None, fee_overrides: str | None = None,
+                           commission_unit: str = "%", apply_statutory: bool | None = None,
+                           tier: dict | None = None, is_etf: bool = False,
+                           exchange: str | None = None) -> tuple[list[float], list[float]]:
+    """按「委托单」整体算 fee/tax, 再按成交额/数量分摊。返回 (fees, taxes)。
+
+    最低佣金/平台最低费/封顶都只能按一张委托收一次; 分笔成交按权重分摊回每条流水。
     """
-    c_rate = _COMMISSION_RATE if commission_rate is None else commission_rate
-    c_min = _COMMISSION_MIN if commission_min is None else commission_min
+    del fee_overrides, apply_statutory
     from services.trade_fills import one_order_clusters, tick_for_code
     groups: dict[tuple, list[int]] = {}
     for i, a in enumerate(actions):
         groups.setdefault(_order_key(a), []).append(i)
 
-    out = [0.0] * len(actions)
+    fees = [0.0] * len(actions)
+    taxes = [0.0] * len(actions)
     for key, coarse in groups.items():
         code = key[0]
         mkt = _foreign_market(code)
-        if code and not mkt and not is_a_share(code):
+        if code and not mkt and not is_a_share(code) and str(commission_unit) != "张":
             continue
-        t0 = (actions[coarse[0]].get("action_type") or "")
-        if t0 not in ACQUIRE and t0 not in RELEASE:
+        if key[2] not in ("A", "R"):
             continue
-        # 粗分组里再按「同一分钟 + ≤4 跳板」切出真正的委托单(判据与复盘共用一份实现)
         rows = [actions[i] for i in coarse]
         clusters = one_order_clusters(rows, price_of=lambda a: a.get("price"),
                                       time_of=lambda a: a.get("trade_time"),
                                       tick=tick_for_code(code, float(rows[0].get("price") or 0) or None))
-        if mkt:                                  # 港美股: 一张委托整体算(平台费/最低佣金/封顶按单), 再按成交额分摊
-            from services.market_fees import order_fee, schedules
-            sched = schedules(fee_overrides)
-            for cl in clusters:
-                idxs = [coarse[j] for j in cl]
-                amts = [float(actions[i].get("price") or 0) * float(actions[i].get("shares") or 0) for i in idxs]
-                total, sh = sum(amts), sum(float(actions[i].get("shares") or 0) for i in idxs)
-                if total <= 0:
-                    continue
-                fee = order_fee(mkt, "sell" if t0 in RELEASE else "buy", total, sh, key[1],
-                                broker=actions[idxs[0]].get("broker"), sched=sched)
-                for i, amt in zip(idxs, amts):
-                    out[i] = fee * (amt / total)
-            continue
         for cl in clusters:
             idxs = [coarse[j] for j in cl]
             amts = [float(actions[i].get("price") or 0) * float(actions[i].get("shares") or 0)
                     for i in idxs]
             total = sum(amts)
-            if total <= 0:
+            shares = sum(float(actions[i].get("shares") or 0) for i in idxs)
+            if total <= 0 and shares <= 0:
                 continue
-            commission = max(total * c_rate, c_min)     # ← 整张委托只收一次最低佣金
-            stamp_rate = _STAMP_RATE if t0 in RELEASE else 0.0
-            per_unit = stamp_rate + _TRANSFER_RATE + _EXCHANGE_HANDLE_RATE + _REGULATORY_FEE_RATE
-            for i, amt in zip(idxs, amts):
-                out[i] = commission * (amt / total) + amt * per_unit
-    return out
+            quote = market_fees.quote_trade(
+                _asset_type_of(code, commission_unit, market=mkt, is_etf=is_etf),
+                "sell" if key[2] == "R" else "buy", total, shares=shares,
+                contracts=shares if str(commission_unit) == "张" else 0,
+                day=key[1], tier=tier or _legacy_tier(commission_rate, commission_min, commission_unit),
+                exchange=exchange)
+            weights = ([float(actions[i].get("shares") or 0) for i in idxs]
+                       if str(commission_unit) in ("股", "张") else amts)
+            total_w = sum(weights) or total
+            if total_w <= 0:
+                continue
+            for i, w in zip(idxs, weights):
+                fees[i] += quote.fee * (w / total_w)
+                taxes[i] += quote.tax * (w / total_w)
+    return fees, taxes
+
+
+def allocate_trade_fees(actions: list[dict], *args, **kwargs) -> list[float]:
+    """兼容旧调用方: 返回 fee+tax 合计列表。新代码请用 allocate_trade_fees_ex 拆分。"""
+    fees, taxes = allocate_trade_fees_ex(actions, *args, **kwargs)
+    return [round(f + t, 6) for f, t in zip(fees, taxes)]
 
 
 def _parse_date(s: str | None) -> date:
@@ -200,12 +243,13 @@ def compute_position_state(
     commission_rate: float | None = None,
     commission_min: float | None = None,
     fx_now: float | None = None,
-    switch_date: str | None = None,
+    commission_unit: str = "%",
+    apply_statutory: bool | None = None,
 ) -> dict:
     """加权平均成本法: 一次按时间顺序遍历流水, 成本=累计买入(含费)÷累计买入股数。
 
     每笔卖出/平仓立即结算为已实现事件((卖价−当时均价)×股数−卖出费), 全部事件在
-    realized_events(切换日后)/realized_events_all(诊断) 里; 已实现 = Σ切换日后事件+分红。
+    realized_events 里; 已实现 = Σ全部平仓事件+分红(自用户首次使用起全历史)。
     份额归零 → 成本基准清零重起。卖出不改成本价。
 
     Each action must have: action_type, price (float), shares (int), trade_date (str).
@@ -215,7 +259,6 @@ def compute_position_state(
     weighted-average cost so it matches what the brokerage app displays.
 
     fx_now: 港美股当前汇率(没记 fx_rate 的流水按它折人民币); 不传且用得到时现取 code_fx。
-    switch_date: 核算切换日(YYYY-MM-DD), 该日(含)之后的平仓事件才计入已实现; None=不限。
     """
     if today is None:
         today = date.today()
@@ -226,7 +269,9 @@ def compute_position_state(
     direction = next((str(a.get("direction") or "").upper() for a in actions if a.get("direction")), "")
     if direction in ("LONG", "SHORT"):
         sign = -1.0 if direction == "SHORT" else 1.0
-        remap = {"OPEN": "BUY", "CLOSE": "SELL"}
+        # 加权平均成本法按 买入/卖出 配对: 多头 OPEN→BUY、CLOSE/EXERCISE→SELL;
+        # 空头走负价技巧, 映射相同(价格已取负, 配对数学不变)。
+        remap = {"OPEN": "BUY", "CLOSE": "SELL", "EXERCISE": "SELL"}
         actions = [dict(a,
                         price=(float(a.get("price") or 0) * sign),
                         action_type=remap.get(a.get("action_type"), a.get("action_type")))
@@ -253,9 +298,10 @@ def compute_position_state(
 
     # 估算费用先按「委托单」整体算一遍再分摊回每笔 —— 逐笔各取一次 5 元最低佣金
     # 会把同一张委托的分笔成交重复收费(实测这份流水多收 101.22 元)。
-    _alloc = allocate_trade_fees(
+    _alloc_fees, _alloc_taxes = allocate_trade_fees_ex(
         [dict(a, stock_code=a.get("stock_code") or stock_code) for a in sorted_actions],
-        commission_rate, commission_min) if stock_code else []
+        commission_rate, commission_min,
+        commission_unit=commission_unit, apply_statutory=apply_statutory) if stock_code else ([], [])
 
     def _fee_of(a, t, price, shares, idx=None):
         # action.fee 非 NULL = 用户手填覆盖; 否则用调用方按每笔 broker 预算的 _auto_fee;
@@ -267,26 +313,34 @@ def compute_position_state(
             return float(override)
         if a.get("_auto_fee") is not None:
             return float(a["_auto_fee"])
-        return _alloc[idx] if (idx is not None and idx < len(_alloc)) else 0.0
+        return _alloc_fees[idx] if (idx is not None and idx < len(_alloc_fees)) else 0.0
+
+    def _tax_of(a, idx=None):
+        if not stock_code:
+            return 0.0
+        override = a.get("tax")
+        if override is not None:
+            return float(override)
+        if a.get("_auto_tax") is not None:
+            return float(a["_auto_tax"])
+        return _alloc_taxes[idx] if (idx is not None and idx < len(_alloc_taxes)) else 0.0
 
     # ── 加权平均成本法(2026-11 定稿, 替代 FIFO+综合成本摊薄) ──────────────
     #   · 成本价 = 累计买入(含买入费)金额 ÷ 累计买入股数 —— 只由买入决定, 卖出不改
-    #   · 卖出/平仓: 已实现 = (卖价 − 当时均价)×股数 − 卖出费, 立即结算并生成事件
-    #   · 加仓按加权更新; BONUS(送股, 价 0)摊低均价; SPLIT 份额×r → 均价自动 ÷r
+    #   · 卖出/平仓: 已实现 = (卖价 − 当时均价)×股数×乘数 − (卖出费 + 税), 立即结算并生成事件
+    #   · 加仓按加权更新; S-DIVIDEND(送股, 价 0)摊低均价; 拆合股 份额×r → 均价自动 ÷r
     #   · 份额归零 → 成本基准清零(重新建仓从新买价起算, 无"持仓段"概念)
-    #   · 分红(INCOME): 全额进已实现, 不碰成本(用户定稿口径, 与成本法无关)
+    #   · 分红(C-DIVIDEND): 全额进已实现, 不碰成本(与成本法无关的独立收益流)
     #   · 汇率: 账本按原币记, 每笔的 CNY 口径 = 原币 × 该笔汇率; 已实现的汇兑部分单列
     #     (basis 的隐含平均汇率 = basis_c/basis_n, 卖出汇率偏离它即是汇兑损益)
-    #   · 切换日: trade_date >= realized_switch_date 的平仓事件才进 realized_pnl/
-    #     落 realized_events(用户定稿: 历史不回溯); 分红全额计入, 不受切换日约束
-    basis_n = basis_c = 0.0        # 累计买入金额(原币 / CNY), 含买入费
+    basis_n = basis_c = 0.0        # 累计买入金额(原币 / CNY), 含买入费与税
     basis_sh = 0.0                 # 累计买入股数(剩余持仓口径)
     buy_lots = []                  # 剩余买入批次 {shares, price, fx, date}: 天数加权与展示用
-    all_events: list[dict] = []    # 每笔卖出/平仓的已实现事件(切换日过滤在汇总层做)
+    all_events: list[dict] = []    # 每笔卖出/平仓的已实现事件(全部历史, 落 realized_events 用)
     income_realized = income_realized_c = 0.0   # 现金分红累计(税后, 原币/CNY)
     dividend_tax = 0.0             # 港美股分红预扣税累计(原币)
     fx_realized = 0.0              # 已实现里的汇兑部分(CNY)
-    total_fees = 0.0               # 全周期手续费(CNY, 展示用)
+    total_fees = 0.0               # 全周期手续费+税(CNY, 展示用)
 
     for _i, a in enumerate(sorted_actions):
         t = a.get("action_type", "")
@@ -297,11 +351,15 @@ def compute_position_state(
         if t in ACQUIRE and shares > 0:
             fx = _fx_of(a)
             f = _fee_of(a, t, price, shares, _i)
-            basis_n += price * shares + (f / fx if fx else 0.0)
-            basis_c += price * shares * fx + f
+            taxv = _tax_of(a, _i)
+            # 衍生品乘数口径: basis_n 是"每价格单位"账(平仓时 ×mult), 绝对费/税入基要 ÷mult,
+            # 否则费/税被乘数放大(实测 70 → 350); basis_c 是绝对 CNY, 费/税按绝对值入基
+            mult = float(a.get("contract_multiplier") or 0) or 1.0
+            basis_n += price * shares + ((f + taxv) / mult / fx)
+            basis_c += price * shares * fx + f + taxv
             basis_sh += shares
             buy_lots.append({"shares": shares, "price": price, "fx": fx, "date": ad})
-            total_fees += f
+            total_fees += f + taxv
         elif t in RELEASE and shares > 0:
             fx = _fx_of(a)
             if basis_sh <= 1e-9:
@@ -310,10 +368,12 @@ def compute_position_state(
             avg_c = basis_c / basis_sh
             matched = min(shares, basis_sh)   # 超卖钳位(漏录买入的防御), 事件按实际配平的股数
             f = _fee_of(a, t, price, shares, _i)
-            # 衍生品乘数: 账本按"每单位"记, 真实盈亏 ×乘数(流水每笔带历史乘数); 费用是整单绝对值, 不乘
+            taxv = _tax_of(a, _i)
+            # 衍生品乘数: 账本按"每单位"记, 价差部分 ×乘数(流水每笔带历史乘数);
+            # 费用/税是整单绝对值, 不乘乘数
             mult = float(a.get("contract_multiplier") or 0) or 1.0
-            pnl_n = ((price - avg_n) * matched - (f / fx if fx else 0.0)) * mult
-            pnl_c = ((price * fx - avg_c) * matched - f) * mult
+            pnl_n = ((price - avg_n) * matched) * mult - ((f + taxv) / fx)
+            pnl_c = ((price * fx - avg_c) * matched) * mult - (f + taxv)
             fx_realized += avg_n * matched * (fx - (avg_c / avg_n if avg_n else 1.0)) * mult
             basis_n -= avg_n * matched
             basis_c -= avg_c * matched
@@ -342,7 +402,7 @@ def compute_position_state(
                 basis_n = basis_c = 0.0
                 basis_sh = 0.0
                 buy_lots = []
-        elif t == SPLIT:
+        elif t in SPLIT_TYPES:
             r = split_ratio(a)
             if r > 0 and basis_sh > 1e-9:
                 # 拆股/合股: 股数×r, 总成本一分不动 → 均价自动 ÷r。合股零碎股券商折现金
@@ -371,15 +431,18 @@ def compute_position_state(
                     buy_lots = []
         elif t in INCOME:
             # 现金分红: 显式 amount, 或 price(每股股息) × shares(持股数) —— 都是税前。
-            # 全额进已实现, 不碰成本(用户定稿口径), 不受切换日约束(与成本法无关的收益流)。
+            # 全额进已实现, 不碰成本(用户定稿口径; 与成本法无关的独立收益流)。
             amt = float(a.get("amount") or 0)
             if amt <= 0:
                 amt = float(a.get("price") or 0) * float(a.get("shares") or 0)
-            # 预扣税: 港美股的分红行用 fee 字段记税(手填为准); 没填按收费方案的默认税率估(美股 W-8BEN 10%, 港股 0)
+            # 预扣税: 优先读 tax 列(手填/自动同步), 旧口径的 fee 列兜底(历史行把税记在 fee);
+            # 都没有按收费方案的默认税率估(美股 W-8BEN 10%, 港股 0)
             tax = 0.0
             mkt = _foreign_market(a.get("stock_code") or stock_code)
             if mkt:
-                if a.get("fee") is not None:
+                if a.get("tax") is not None:
+                    tax = float(a["tax"])
+                elif a.get("fee") is not None:
                     tax = float(a["fee"])
                 else:
                     from services.market_fees import dividend_tax_rate
@@ -388,14 +451,13 @@ def compute_position_state(
             income_realized += amt - tax
             income_realized_c += (amt - tax) * _fx_of(a)
 
-    # ── 汇总: 已实现 = Σ 切换日后的平仓事件 + 分红(全历史) ──────────────
-    def _in_switch(e):
-        return switch_date is None or (e.get("trade_date") or "") >= switch_date
-    switched = [e for e in all_events if _in_switch(e)]
-    realized_pnl = round(sum(e["realized_pnl_native"] for e in switched) + income_realized, 2)
-    realized_pnl_cny = round(sum(e["realized_pnl"] for e in switched) + income_realized_c, 2)
+    # ── 汇总: 已实现 = Σ 全部平仓事件 + 分红(全历史) ──────────────
+    # 全部口径从用户首次使用起回溯全部历史(用户定稿 2026-11-27, 取代之前的切换日不回溯):
+    # 每笔卖出的"当时均价"由其之前的买入序列唯一决定, 全量重放无歧义。
+    realized_pnl = round(sum(e["realized_pnl_native"] for e in all_events) + income_realized, 2)
+    realized_pnl_cny = round(sum(e["realized_pnl"] for e in all_events) + income_realized_c, 2)
     # carry 概念已死: 浮动 = 市值 − 成本×份额, 从不含已实现 → 顶栏总盈亏直接相加。
-    # 兼容旧消费方: realized_carry = 已实现本身(切换日后事件 + 分红)。
+    # 兼容旧消费方: realized_carry = 已实现本身。
     realized_carry = realized_pnl
     realized_carry_cny = realized_pnl_cny
 
@@ -420,10 +482,9 @@ def compute_position_state(
         "fifo_cost_price": round(-avg_n, 4) if direction == "SHORT" else round(avg_n, 4),
         "total_fees": round(total_fees, 2),
         "weighted_days": int(round(weighted_days)),
-        "realized_pnl": realized_pnl,                    # 原币口径(切换日后事件 + 分红)
+        "realized_pnl": realized_pnl,                    # 原币口径(全部历史事件 + 分红)
         "realized_carry": realized_carry,                # 兼容键 = realized_pnl(浮动已不含已实现)
-        "realized_events": switched,                     # 切换日后的平仓事件(落 realized_events 用)
-        "realized_events_all": all_events,               # 全部事件(诊断/重放校验用, 不落表)
+        "realized_events": all_events,                   # 全部平仓事件(落 realized_events 表用)
         "income_realized": round(income_realized, 2),   # 累计现金分红 (DIVIDEND, 全额进已实现)
         "dividend_tax": round(dividend_tax, 2),         # 港美股分红预扣税累计(原币; 手填 fee 才有)
         "cost_value_cny": round(abs(avg_c * total_shares), 2) if direction == "SHORT" else round(avg_c * total_shares, 2),
@@ -439,9 +500,8 @@ def compute_position_state(
 
 
 # ---------- 带费用/汇率解析的统一入口(异步, 读库) ----------
-# 所有要「某只票现在的账」的地方都走 ledger_state: 每笔按自己的券商(没填用持仓券商)估费,
-# 港美股收费方案吃 app_config.fee_schedules 的覆盖, 当前汇率懒取。各处自己拼参数容易漏一项
-# (曾经 realized / trade-review / today-pnl 都没走自动估费, 港美股的费用回退成内置默认方案)。
+# 所有要「某只票现在的账」的地方都走 ledger_state: 每笔按自己的券商档案费率估费,
+# fee/tax 由 services.market_fees 统一出, 当前汇率懒取。
 
 async def _product_fee_of(code: str) -> dict | None:
     """thscode → 品种行(symbol_dict JOIN assets_classify), 含比例费率与每手乘数。
@@ -462,39 +522,60 @@ async def _product_fee_of(code: str) -> dict | None:
         return None
 
 
+async def _asset_meta_of_codes(codes: list[str]) -> dict:
+    """从 symbol_dict JOIN assets_classify 取小类/中类/乘数; 分类统一以库为准。"""
+    codes = sorted({c for c in codes if c})
+    if not codes:
+        return {}
+    try:
+        from database import get_db
+        db = await get_db()
+        try:
+            cur = await db.execute(
+                "SELECT s.code, s.sub_assets_type, c.main_assets_type, s.trade_amount "
+                "FROM symbol_dict s LEFT JOIN assets_classify c "
+                "ON c.sub_assets_type = s.sub_assets_type WHERE s.code = ANY(?)", (codes,))
+            return {r[0]: {"sub": r[1], "main": r[2], "trade_amount": r[3]}
+                    for r in await cur.fetchall()}
+        finally:
+            await db.close()
+    except Exception:
+        return {}
+
+
 async def broker_fee_resolver():
-    """一次性读券商表, 返回 (name, market)->(rate,min) 解析器(找不到→内置默认), 避免每笔查库。
+    """一次性读用户自己的资金账户, 返回按券商档案费率档计算的 quote 解析器。"""
+    from database import list_brokers, fee_for_sub
+    accounts = await list_brokers()
+    byname = {x["name"]: x for x in accounts}
+    _SUB_BY_MKT = {"A": "a_comm_stock", "HK": "hk_comm_stock", "US": "us_comm_stock"}
+    _OPT_BY_MKT = {"A": "cn_options", "HK": "hk_options", "US": "us_options"}
 
-    同名券商可按类型并存(富途同时作港股/美股), 解析时按流水代码的市场挑对应类型的那条;
-    市场对不上或同名只有一条时取第一条, 都没有再兜底内置默认费率。
-    """
-    from database import list_brokers
-    brokers = await list_brokers()
-    default = None  # 已无默认券商概念: 找不到具体券商→(None, None) 走模块内置默认费率
-    byname: dict = {}
-    for x in brokers:
-        byname.setdefault(x["name"], []).append(x)
-    _MKT_TYPE = {"A": "A股", "HK": "港股", "US": "美股"}
+    def tier(name, market=None, is_option=False, exchange=None, sub=None) -> dict | None:
+        if sub is None:
+            sub = (_OPT_BY_MKT if is_option else _SUB_BY_MKT).get(market)
+        acct = byname.get(name) if name else None
+        if not acct:
+            return None
+        return fee_for_sub(acct.get("fee_rate"), sub) or fee_for_sub(acct.get("fee_rate"))
 
-    def resolve(name, market=None):
-        rows = byname.get(name) if name else None
-        if rows:
-            want = _MKT_TYPE.get(market)
-            hit = next((x for x in rows if x.get("type") == want), None) if want else None
-            pick = hit or rows[0]
-            return (pick["stock_rate"], pick["stock_min"])
-        return (default["stock_rate"], default["stock_min"]) if default else (None, None)
+    def quote(name, *, market=None, is_option=False, is_etf=False, exchange=None,
+              sub=None, side="buy", amount=0, shares=0, contracts=0,
+              day="", future=False) -> market_fees.FeeQuote:
+        hit = tier(name, market, is_option, exchange, sub)
+        if future:
+            asset_type = market_fees.FUTURE
+        else:
+            asset_type = _asset_type_of("", "%", is_option=is_option, market=market, is_etf=is_etf)
+            if asset_type == market_fees.A_STOCK and exchange and (
+                    "BJ" in str(exchange).upper() or "XBEI" in str(exchange).upper()):
+                asset_type = market_fees.BJ_STOCK
+        return market_fees.quote_trade(
+            asset_type, side, amount, shares=shares, contracts=contracts, day=day,
+            tier=hit or _legacy_tier(None, None, "%"), exchange=exchange)
 
-    def resolve_fut(name):
-        """期货/期权手续费档(每手, 原币)。同名券商同口径; 没有券商 → (0,0)=逐笔手填。"""
-        rows = byname.get(name) if name else None
-        pick = (rows[0] if rows else None) or default
-        if not pick:
-            return (0.0, 0.0)
-        return (pick.get("fut_rate") or 0.0, pick.get("fut_min") or 0.0)
-
-    resolve.fut = resolve_fut       # 挂在同一个 resolver 上, 免得调用方多管一个对象
-    return resolve
+    quote.tier = tier
+    return quote
 
 
 _UNSET = object()
@@ -502,58 +583,68 @@ _UNSET = object()
 
 async def attach_auto_fees(actions: list, stock_code: str, holding_broker, resolve=None,
                            fee_overrides=_UNSET):
-    """给每笔流水按自己的 broker(没有则用持仓券商)预算自动手续费 → a['_auto_fee']。
-
-    佣金最低值(5 元起)按「委托单」收一次, 不是按成交笔 —— 一张单分几个价位成交时
-    逐笔各取一次最低值会重复收费(实测这份流水多收 101.22 元)。所以先按券商分组,
-    组内交给 allocate_trade_fees 合并同一委托再分摊。港美股的收费方案也按这笔实际券商取。
-    """
+    """给每笔流水挂 _auto_fee / _auto_tax(按用户券商档案 + 统一公式引擎)。"""
+    del fee_overrides                      # app_config.fee_schedules 已废弃
     if resolve is None:
         resolve = await broker_fee_resolver()
-    if fee_overrides is _UNSET:
-        from database import get_config
-        fee_overrides = await get_config("fee_schedules")   # 港美股收费方案的覆盖(JSON), 见 services/market_fees.py
-    by_broker: dict = {}
-    fut_actions: list = []
-    # 股票空头(OPEN/CLOSE): 估费按**真实交易方向** —— 开空是卖出(印花税在卖出腿),
-    # 平空是买入。账本那边(FIFO 负价技巧)的 OPEN→BUY 映射只服务配对数学, 不代表资金方向。
-    # 直接改 action_type 会污染原行, 复制一份带新类型的进费用管线。
-    _STOCK_FEE_TYPE = {"OPEN": "SELL", "CLOSE": "BUY"}
+    codes = [a.get("stock_code") or stock_code for a in actions]
+    ex_map = {}
+    try:
+        from database import exchanges_of_codes
+        ex_map = await exchanges_of_codes(codes)
+    except Exception:
+        pass
+    metas = await _asset_meta_of_codes(codes)
     from services.ths_fuyao import is_thscode
-    for a in actions:
+    from services.trade_fills import one_order_clusters, tick_for_code
+
+    # 同券商 + 同资产类型 + 同交易日才可能属于同一张委托; 委托切簇仍用 _order_key + tick。
+    groups: dict[tuple, list[int]] = {}
+    for i, a in enumerate(actions):
         code = a.get("stock_code") or stock_code
-        b = a.get("broker") or holding_broker
-        if is_thscode(code):
-            # 期货/期权: 费率优先级: assets_classify 比例费率(open_fee_rate × 名义金额 = 价×乘数×手数)
-            #   > brokers.fut_rate(元/手 × 手数)兜底 > 0。逐笔手填的 fee 覆盖优先(compute 处已按
-            #   a["fee"] 优先)。名义金额是"钱数", 不进按成交金额分摊的 A股管线。
-            lots = float(a.get("shares") or 0)
-            price = float(a.get("price") or 0)
-            fee = 0.0
-            prod = await _product_fee_of(code)          # 品种行(JOIN assets_classify)
-            rate = None
-            if prod:
-                rate = prod.get("open_fee_rate") if (a.get("action_type") or "OPEN") == "OPEN" \
-                    else prod.get("close_fee_rate")
-            if rate is not None and price > 0 and lots > 0:
-                mult = float(a.get("contract_multiplier") or 0) or float(prod.get("trade_amount") or 0) or 1.0
-                fee = price * mult * lots * float(rate)
-            else:
-                fr, fmin = resolve.fut(b)
-                fee = max((fr or 0) * lots, fmin or 0) if fr else 0.0
-            a["_auto_fee"] = fee
-            fut_actions.append(a)
-            continue
-        r, m = resolve(b, _foreign_market(code))
-        # 港美股按券商名分组(方案按名字取); A 股沿用按费率分组
-        by_broker.setdefault((r, m, b if _foreign_market(code) else None), []).append(a)
-    for (r, m, _b), group in by_broker.items():
-        fees = allocate_trade_fees(
-            [dict(a, stock_code=a.get("stock_code") or stock_code, broker=a.get("broker") or holding_broker,
-                  action_type=_STOCK_FEE_TYPE.get((a.get("action_type") or "").upper(), a.get("action_type")))
-             for a in group], r, m, fee_overrides)
-        for a, f in zip(group, fees):
-            a["_auto_fee"] = f
+        meta = metas.get(code, {})
+        future = is_thscode(code)
+        is_etf = "etf" in str(meta.get("sub") or "") or "lof" in str(meta.get("sub") or "") \
+            or "reits" in str(meta.get("sub") or "")
+        key = (a.get("broker") or holding_broker, _foreign_market(code),
+               bool(a.get("option_type")), is_etf,
+               ex_map.get(str(code).upper()) or ex_map.get(code), future,
+               meta.get("sub"), meta.get("trade_amount"))
+        groups.setdefault(key, []).append(i)
+
+    for key, idxs in groups.items():
+        b, mkt, is_opt, is_etf, ex, future, sub, mult = key
+        rows = [actions[i] for i in idxs]
+        by_order: dict[tuple, list[int]] = {}
+        for j, a in enumerate(rows):
+            by_order.setdefault(_order_key(a), []).append(j)
+        for order_key, coarse in by_order.items():
+            clusters = one_order_clusters(
+                [rows[j] for j in coarse], price_of=lambda a: a.get("price"),
+                time_of=lambda a: a.get("trade_time"),
+                tick=tick_for_code(rows[coarse[0]].get("stock_code") or stock_code,
+                                   float(rows[coarse[0]].get("price") or 0) or None))
+            for cl in clusters:
+                group = [actions[coarse[j]] for j in cl]
+                mult_v = float(mult or 0) or 1.0
+                amounts = [float(a.get("price") or 0) * float(a.get("shares") or 0)
+                           * (mult_v if future else 1.0) for a in group]
+                total = sum(amounts)
+                shares = sum(float(a.get("shares") or 0) for a in group)
+                if total <= 0 and shares <= 0:
+                    continue
+                side = "sell" if order_key[2] == "R" else "buy"
+                q = resolve(b, market=mkt, is_option=is_opt, is_etf=is_etf, exchange=ex,
+                            sub=sub, side=side, amount=total, shares=shares,
+                            contracts=shares if is_opt else 0,
+                            day=str(order_key[1] or "")[:10], future=future)
+                weights = amounts if not is_opt else [float(a.get("shares") or 0) for a in group]
+                total_w = sum(weights) or total
+                if total_w <= 0:
+                    continue
+                for a, w in zip(group, weights):
+                    a["_auto_fee"] = q.fee * (w / total_w)
+                    a["_auto_tax"] = q.tax * (w / total_w)
     return resolve
 
 
@@ -564,7 +655,7 @@ async def ledger_state(code: str, actions: list | None = None, holding_broker=_U
 
     actions 不传则读库; holding_broker 不传则读持仓行的 broker。会原地给 actions 挂 _auto_fee。
     核算口径(加权平均): 成本只由买入决定, 每笔卖出立即结算为已实现事件; 已实现 = Σ
-    切换日后平仓事件 + 分红。切换日从 app_config 读(60s 缓存)。
+    全部平仓事件 + 分红(自用户首次使用起全历史)。
     港美股没传 fx_now 时取一次当前汇率(放线程里, 不卡事件循环)。
     """
     import asyncio
@@ -578,32 +669,17 @@ async def ledger_state(code: str, actions: list | None = None, holding_broker=_U
     if fx_now is None and _foreign_market(code) and any(not a.get("fx_rate") for a in actions):
         from services.market_data import code_fx
         fx_now = await asyncio.to_thread(code_fx, code)
-    c_rate, c_min = resolve(holding_broker, _foreign_market(code))
-    st = compute_position_state(actions, stock_code=code, commission_rate=c_rate, commission_min=c_min,
-                                fx_now=fx_now, switch_date=await get_realized_switch_date())
-    return st
-
-
-# ── 核算切换日(realized_switch_date, 60s 缓存): 该日(含)之后的平仓事件才计入已实现 ──
-_switch_cache: list = [None, 0.0]
-
-
-async def get_realized_switch_date() -> str:
-    import time
-    if _switch_cache[0] and time.time() - _switch_cache[1] < 60:
-        return _switch_cache[0]
-    from database import get_realized_switch_date as _db_get
-    v = await _db_get()
-    _switch_cache[0] = v
-    _switch_cache[1] = time.time()
-    return v
+    # attach_auto_fees 已按每笔券商档案挂好 _auto_fee/_auto_tax;
+    # compute_position_state 优先读它们(手填 fee/tax 仍优先), 不再传 FeeSpec 旧参数。
+    return await asyncio.to_thread(
+        compute_position_state, actions, stock_code=code, fx_now=fx_now)
 
 
 async def rebuild_realized_events(code: str):
     """重放一只标的的全部流水, 重建 realized_events(幂等, 多空各一本账)。
 
-    direction 分组重放(与 /realized、_recompute_holding 同口径); 切换日之后的平仓
-    事件才落表(用户定稿: 历史不回溯)。事件带 action_id 可追溯到原流水。返回落表数。
+    direction 分组重放(与 /realized、_recompute_holding 同口径); 落表**全部历史**事件
+    (全部口径自用户首次使用起统计)。事件带 action_id 可追溯到原流水。返回落表数。
     """
     from database import (get_position_actions, replace_realized_events,
                           get_holding, get_all_holdings)
@@ -617,17 +693,13 @@ async def rebuild_realized_events(code: str):
     sub = h0.get("sub_assets_type")
     ticker = h0.get("ticker") or code.split(".")[0]
     resolve = await broker_fee_resolver()
-    from database import get_config
-    fee_overrides = await get_config("fee_schedules")
-    switch_date = await get_realized_switch_date()
 
     dir_groups: dict = {}
     for a in acts_all:
         dir_groups.setdefault(a.get("direction") or "LONG", []).append(a)
     rows: list[dict] = []
     for d, acts in dir_groups.items():
-        st = await ledger_state(code, acts, h0.get("broker"), resolve=resolve,
-                                fee_overrides=fee_overrides)
+        st = await ledger_state(code, acts, h0.get("broker"), resolve=resolve)
         for e in st.get("realized_events") or []:
             rows.append({
                 "code": code,
@@ -643,7 +715,7 @@ async def rebuild_realized_events(code: str):
                 "realized_pnl_native": e.get("realized_pnl_native"),
                 "fee": e.get("fee"),
                 "fx_rate": e.get("fx_rate"),
-                "contract_multiplier": e.get("contract_multiplier") or h0.get("contract_multiplier"),
+                "contract_multiplier": e.get("contract_multiplier") or h0.get("trade_amount"),
                 "trade_date": e.get("trade_date"),
             })
     return await replace_realized_events(code, rows)

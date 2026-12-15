@@ -45,7 +45,8 @@ async function saveStock(d, ctx) {
   if (holding) {
     await fetchJSON(`/api/portfolio/${encodeURIComponent(code)}/actions`, {
       method: 'POST',
-      body: JSON.stringify({ action_type: sell ? 'SELL' : 'BUY', ...body }),
+      // 统一 action_type: 股票买卖落 OPEN(开仓/买入)/CLOSE(平仓/卖出)
+      body: JSON.stringify({ action_type: sell ? 'CLOSE' : 'OPEN', ...body }),
     })
     return `${sell ? '卖出' : '加仓'} ${holding.stock_name || code} ${shares}@${price}`
   }
@@ -67,7 +68,7 @@ async function saveFutures(d, ctx) {
   if (!product) throw new Error(`symbol_dict 里没有品种「${q}」(需先在品种库维护)`)
   const month = String(d.month || '').trim()
   if (!/^\d{4}$/.test(month)) throw new Error('合约月份应为 YYMM 四位数字')
-  // symbol_dict.suffix 直接维护为同花顺后缀(SHF/CFE...), 原样拼接;
+  // suffix 由后端从 exchange.suffix_comm 派生(回落 suffix_ths), 原样拼接;
   // 基底用 product.ticker(裸品种字母), 不用 code(全表唯一编号, 品种行可能带后缀, 避免拼出双重后缀)
   const thscode = `${product.ticker}${month}${product.suffix ? '.' + product.suffix : ''}`.toUpperCase()
   const direction = (d.direction || 'LONG').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG'

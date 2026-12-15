@@ -40,7 +40,7 @@ from database import save_symbol_dict, load_symbol_dict
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
-# ths exchange_code(全名) → symbol_dict.suffix(标准后缀)
+# ths exchange_code(全名) → ths 市场后缀(仅用于现算 exchange_mic, 不再落 symbol_dict.suffix)
 EXCHANGE_SUFFIX_MAP = {
     "CFFEX": "CFE",
     "CZCE": "CZC",
@@ -66,8 +66,9 @@ def _derive_delivery(variety_code: str) -> str:
     return DELIVERY_OVERRIDE.get(code) or (code[:-1] if code.endswith("O") else code)
 
 
-def _map_rows(items: list[dict], name_by_code: dict, force_name: bool) -> list[tuple]:
-    """ths options varieties 原始列表 → save_symbol_dict 的 10 元组列表。"""
+async def _map_rows(items: list[dict], name_by_code: dict, force_name: bool) -> list[tuple]:
+    """ths options varieties 原始列表 → save_symbol_dict 的 10 元组列表(第5位=exchange_mic)。"""
+    from services.exchange_map import suffix_to_mic
     rows, skipped = [], 0
     for v in items:
         variety_code = str(v.get("variety_code") or "").strip().upper()
@@ -77,9 +78,14 @@ def _map_rows(items: list[dict], name_by_code: dict, force_name: bool) -> list[t
             logger.warning(f"跳过缺 variety_code/exchange_code 的记录: {v}")
             skipped += 1
             continue
-        suffix = EXCHANGE_SUFFIX_MAP.get(ex)
-        if suffix is None:
+        market_suffix = EXCHANGE_SUFFIX_MAP.get(ex)
+        if market_suffix is None:
             logger.warning(f"跳过未知交易所 {ex} variety={variety_code}")
+            skipped += 1
+            continue
+        mic = await suffix_to_mic(market_suffix)
+        if not mic:
+            logger.warning(f"交易所 {ex} 未映射到 exchange.mic, variety={variety_code}")
             skipped += 1
             continue
         trade_amount = v.get("trade_amount") or v.get("contract_multiplier")
@@ -93,8 +99,8 @@ def _map_rows(items: list[dict], name_by_code: dict, force_name: bool) -> list[t
                 logger.warning(
                     f"{variety_code}: 交割标的 {delivery_code} 未在 symbol_dict 匹配到名称"
                     f"(先跑 update_futures_list.py 灌期货品种, 或用 --force-name 兜底)")
-        # 10 元组: code, name, ticker, sub, suffix, trade_amount, margin_rate, data_source, delivery_code, delivery_name
-        rows.append((variety_code, name, variety_code, "cn_options", suffix,
+        # 10 元组: code, name, ticker, sub, exchange_mic, trade_amount, margin_rate, data_source, delivery_code, delivery_name
+        rows.append((variety_code, name, variety_code, "cn_options", mic,
                      trade_amount, margin_rate, "ths", delivery_code, delivery_name))
     if skipped:
         logger.info(f"跳过 {skipped} 条无效记录")
@@ -109,7 +115,7 @@ async def main(force_name: bool) -> None:
     if not items:
         logger.warning("options varieties_list 返回空, 跳过")
         return
-    rows = _map_rows(items, name_by_code, force_name)
+    rows = await _map_rows(items, name_by_code, force_name)
     if not rows:
         logger.info("无可写入的期权品种")
         return

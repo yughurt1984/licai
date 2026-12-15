@@ -1,4 +1,5 @@
-export const ACQUIRE = new Set(['BUY', 'ADD', 'BONUS'])
+export const ACQUIRE = new Set(['OPEN', 'STOCK_DIVIDEND',   // 统一 action_type: 开仓/送股=买侧(B 标记)
+  'BUY', 'ADD', 'BONUS'])   // ← 迁移前旧值兜底
 
 export const MA_WARMUP = 60           // 日K 多取的均线预热根数(够 MA60 从首根可见蜡烛起连续)
 

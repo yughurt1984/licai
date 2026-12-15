@@ -1,0 +1,2 @@
+api/portfolio_routes.py:396:            "WHERE user_id = ? AND UPPER(action_type) IN ('DIVIDEND', 'INCOME')", (_uid(),))
+database.py:218:    side TEXT DEFAULT 'SELL',            -- SELL | CLOSE | REDUCE(灞曠ず璇箟)

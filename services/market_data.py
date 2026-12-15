@@ -543,23 +543,15 @@ def get_fx_rate(currency: str) -> float:
 
 
 # ── 汇率历史: 外管局人民币汇率中间价, 单源 · 一天一个价 ────────────────────────
-# 数据源: akshare fx_central_parity_safe(SAFE 官方中间价, 一次全历史全货币, 实测 ~8s/8086 行)。
+# 数据源: akshare fx_central_parity_safe(SAFE 官方中间价, 一次全历史, 实测 ~8s)。
 # 记账口径: 当日统计直接取序列最新行 —— 当天未发布(9:15 前/节假日)顺延前一交易日, 无盘中实时链。
-# 标价法: 直接标价币种(100 外币折人民币)→ /100; 间接标价(100 人民币折外币, 林吉特/卢布/
-# 兰特/韩元/迪拉姆/里亚尔/福林/兹罗提/丹麦克朗/瑞典克朗/挪威克朗/里拉/比索/泰铢)→ 100/值。
-# 新增市场只需在此表加一行(如 SGD: ("新加坡元", True)), 取数/入库/折算全自动。
+# 只引入实际持仓涉及的币种(目前 USD/HKD/JPY, 对应美股/港股/日股); 后续新增市场再往此表加行
+# (直接标价 True: 100 外币折人民币 → /100; 间接标价 False: 100 人民币折外币 → 100/值),
+# 取数/入库/折算全自动。
 _FX_PARITY: dict[str, tuple[str, bool]] = {
-    "USD": ("美元", True), "EUR": ("欧元", True), "JPY": ("日元", True),
-    "HKD": ("港元", True), "GBP": ("英镑", True), "AUD": ("澳元", True),
-    "NZD": ("新西兰元", True), "SGD": ("新加坡元", True), "CHF": ("瑞士法郎", True),
-    "CAD": ("加元", True), "MOP": ("澳门元", True),
-    "MYR": ("林吉特", False), "RUB": ("卢布", False), "ZAR": ("兰特", False),
-    "KRW": ("韩元", False), "AED": ("迪拉姆", False), "SAR": ("里亚尔", False),
-    "HUF": ("福林", False), "PLN": ("兹罗提", False), "DKK": ("丹麦克朗", False),
-    "SEK": ("瑞典克朗", False), "NOK": ("挪威克朗", False), "TRY": ("里拉", False),
-    "MXN": ("比索", False), "THB": ("泰铢", False),
+    "USD": ("美元", True), "HKD": ("港元", True), "JPY": ("日元", True),
 }
-_FX_FALLBACK = {"USD": 7.2, "HKD": 0.92, "JPY": 0.042, "SGD": 5.2}
+_FX_FALLBACK = {"USD": 7.2, "HKD": 0.92, "JPY": 0.042}
 _FX_PARITY_TTL = 6 * 3600
 _fx_parity_cache: list = [None, 0.0]      # (全货币序列 {cur: {date: rate}}, ts)
 
@@ -703,6 +695,22 @@ def code_fx_on(stock_code: str, day: str | None) -> float | None:
     """这只票在某成交日的汇率; A 股返回 None(不需要记汇率)。"""
     cur = code_currency(stock_code)
     return None if cur == "CNY" else fx_rate_on(cur, day)
+
+
+# 小类 → 标准码市场后缀(集中维护, 不存 assets_classify 列)。
+# 按 sub_assets_type 命名前缀派生; 返回空串表示后缀随码段变化, 走码形推断。
+_MARKET_PREFIX_SUFFIX = (("hk_", "HK"), ("us_", "US"), ("jp_", "JP"))
+
+
+def suffix_of_sub(sub_assets_type: str) -> str:
+    """资产小类 → 标准码后缀(HK/US/JP/OF)。空串 = A股等按码号段推断。"""
+    sub = (sub_assets_type or "").strip().lower()
+    if "otc" in sub:
+        return "OF"
+    for prefix, suffix in _MARKET_PREFIX_SUFFIX:
+        if sub.startswith(prefix):
+            return suffix
+    return ""
 
 
 def _a_share_market_suffix(symbol: str) -> str:

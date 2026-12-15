@@ -12,6 +12,7 @@ class HoldingCreate(BaseModel):
     broker: Optional[str] = None
     fx_rate: Optional[float] = None   # 港美股成交日汇率(每 1 原币折人民币), 按结单填; 不填按成交日自动取
     fee: Optional[float] = None       # 手续费(CNY); 不填由 estimate_trade_fee 按费率自动算
+    tax: Optional[float] = None       # 税(印花税/预扣税, 与 fee 分列); 不填无
     main_assets_type: Optional[str] = None  # 中类(common_share/futures/options/...): 钉住的引擎列; 期货/期权走开仓语义
     direction: Optional[str] = None   # LONG(多) | SHORT(空) — 期货/期权必带; 股票做空传 SHORT(多头不落方向)
     contract_multiplier: Optional[float] = None  # 每手乘数(沪铜 5 / 期权合约单位 10000)

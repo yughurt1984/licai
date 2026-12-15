@@ -48,7 +48,8 @@ export default function StockPanel({ stock, watched, onToggleWatch, groups, myGr
       const h = (Array.isArray(hs) ? hs : []).find(x => String(x.stock_code) === String(code))
       setHeldCost(h && h.cost_price > 0 ? h.cost_price : null)
       const raw = Array.isArray(a) ? a : (a?.actions || [])
-      setActs(raw.filter(x => x.action_type !== 'SPLIT'))
+      const SPLIT_SET = new Set(['SPLIT', 'STOCK_SPLIT', 'REVERSE_SPLIT'])
+      setActs(raw.filter(x => !SPLIT_SET.has(x.action_type)))
     })
     return () => { alive = false }
   }, [code])

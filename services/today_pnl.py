@@ -24,8 +24,8 @@ import asyncio
 import time
 from datetime import datetime, timedelta, timezone
 
-BUY_ACTS = {"BUY", "ADD"}
-SELL_ACTS = {"SELL", "REDUCE", "REDEEM"}
+BUY_ACTS = {"OPEN", "BUY", "ADD"}                      # OPEN 统一值; BUY/ADD 旧值兜底
+SELL_ACTS = {"CLOSE", "EXERCISE", "SELL", "REDUCE", "REDEEM"}   # CLOSE/EXERCISE 统一值; 其余旧值兜底
 
 _cache: tuple | None = None      # (结果, 时间戳)
 _TTL = 12                        # 顶栏与持仓总览各自 20s 轮询, 缓存掉重复的全量 enrich
@@ -67,12 +67,19 @@ def _flow(actions: list, day: str) -> dict:
             continue
         if (a.get("status") or "confirmed") != "confirmed":
             continue                                  # 申购待确认: 钱在途, 还没有份额
+        # 期货/期权/股票空头走 涨跌幅×方向 口径(_compute 里单算), 不进现金流账本:
+        # 现金流口径假设「OPEN=买入市值」, 对空头/衍生品不成立。
+        if (a.get("direction") or "").upper() == "SHORT":
+            continue
+        from services.ths_fuyao import is_thscode
+        if is_thscode(a.get("stock_code") or ""):
+            continue
         act = str(a.get("action_type") or "").upper()
         sh = float(a.get("shares") or 0)
         amt = float(a.get("amount") or 0)
         fee = float(a.get("fee") if a.get("fee") is not None else (a.get("_auto_fee") or 0))
         px = float(a.get("price") or a.get("unit_price") or 0)
-        if act == "SPLIT":
+        if act in ("SPLIT", "STOCK_SPLIT", "REVERSE_SPLIT"):
             from services.position_ledger import split_ratio
             if split_ratio(a) > 0:
                 out["split"] = split_ratio(a)
@@ -151,10 +158,8 @@ async def _compute() -> dict:
                                if any(_flow(arr, d)["bought_shares"] or _flow(arr, d)["sold_shares"] for d in (day, yday))}
     dir_codes = [h["stock_code"] for h in dir_holdings]
     quotes = await get_realtime_quotes(list(a_codes) + dir_codes) if (a_codes or dir_codes) else {}
-    from database import get_config
     from services.position_ledger import attach_auto_fees, broker_fee_resolver
     resolve = await broker_fee_resolver()
-    fee_overrides = await get_config("fee_schedules")
     # ── 期货/期权(双向) + 股票空头: 现金流口径不适用(开仓不是"买入市值"), 按 涨跌幅×方向×名义市值 ──
     # 今天开的仓不能套昨收涨跌幅(昨收与刚开的仓无关): 拆两段算 ——
     #   隔夜段 (现价−昨收)×乘数×昨日已有手数×方向; 今日段 (现价−开仓均价)×乘数×今日开仓手数×方向
@@ -164,7 +169,7 @@ async def _compute() -> dict:
         price, pct = q.get("price"), q.get("change_pct")
         if price is None:
             continue
-        mult = float(hrow.get("contract_multiplier") or 1)
+        mult = float(hrow.get("trade_amount") or 1)
         lots = float(hrow.get("shares") or 0)
         sign = -1.0 if (hrow.get("direction") or "LONG") == "SHORT" else 1.0
         hdir = hrow.get("direction") or "LONG"
@@ -211,7 +216,7 @@ async def _compute() -> dict:
     for code in sorted(a_codes):
         if by_code.get(code):          # 没手填 fee 的流水按看板同一口径估费(每笔券商, 港美股收费方案)
             await attach_auto_fees(by_code[code], code, (holdings.get(code) or {}).get("broker"),
-                                   resolve, fee_overrides)
+                                   resolve)
         q = quotes.get(code) or quotes.get(normalize_stock_code(code)) or {}
         mkt = split_stock_code(code)[0]
         d = _us_session_day(q, day) if mkt == "US" else day

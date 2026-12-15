@@ -155,51 +155,94 @@ export function isOnchainFundKind(k) {
   return k === 'etf' || k === 'reits' || k === 'mm'
 }
 
-// 券商费率: 拉一次缓存. resolveFee 按 (券商名, kind) 给 {rate, min}
+// 券商费率: 短 TTL 缓存. resolveFee 按 (券商名, kind) 给 {rate, min}
+// fee_rate 只是旧 fees 的改名, 内容仍是费率档数组(applies_to/commission/...)。
+// 三个自愈口(修"添加券商后前端不显示"):
+//   1. TTL 15s —— 过期后下次 loadBrokers 重拉(另一台设备/另一窗口加的券商最迟 15s 可见)
+//   2. 失败不缓存 —— 以前 fetch 失败会把 [] 缓存到天荒地老, 下拉只能靠 F5 救
+//   3. 跨标签页 —— 保存方写 localStorage, 其他标签页 storage 事件清缓存并重放窗口广播
 let _brokersCache = null
+let _brokersCacheAt = 0
+const BROKERS_CACHE_TTL = 15_000
+export const BROKERS_EVENT = 'licai:brokers-changed'
+
 export async function loadBrokers() {
-  if (_brokersCache) return _brokersCache
+  const now = Date.now()
+  if (_brokersCache && now - _brokersCacheAt < BROKERS_CACHE_TTL) return _brokersCache
   try {
     const r = await fetch('/api/brokers')
     _brokersCache = await r.json()
-  } catch { _brokersCache = [] }
+    _brokersCacheAt = now
+  } catch {
+    return _brokersCache || []      // 失败保留旧值且不落缓存, 下次调用重试
+  }
   return _brokersCache
 }
-export function clearBrokersCache() { _brokersCache = null }
+export function clearBrokersCache() { _brokersCache = null; _brokersCacheAt = 0 }
 
-// 资产类别 → 券商类型(个人中心券商档案的 type)。添加/编辑资产时券商下拉只出对应类别:
-// A股/场内 ETF 只能选 A股券商, 港股→港股, 美股→美股, 期货/期权→期货, 加密(含 BOT)→Crypto。
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (e) => {
+    if (e.key === 'licai:brokers-changed') {
+      clearBrokersCache()
+      try { window.dispatchEvent(new CustomEvent(BROKERS_EVENT)) } catch {}
+    }
+  })
+}
+
+// 资产类别 → 资产小类(assets_classify.sub_assets_type)。账户来自 /api/brokers:
+// 账户能结算哪些品种完全由券商费率档 fee_rate 的 applies_to 决定, 不靠账户上钉住单一小类。
 export const ASSET_BROKER_TYPE = {
-  A: 'A股', HK: '港股', US: '美股',
-  a_stock: 'A股', etf: 'A股', hk_stock: '港股', us_stock: '美股',
-  FUND: 'A股', FUT: '期货', OPT: '期货', CRYPTO: 'Crypto', BOT: 'Crypto',
+  A: 'a_comm_stock', HK: 'hk_comm_stock', US: 'us_comm_stock',
+  a_stock: 'a_comm_stock', etf: 'cn_etf_fund', hk_stock: 'hk_comm_stock', us_stock: 'us_comm_stock',
+  FUND: ['cn_etf_fund', 'cn_lof_fund', 'cn_reits_fund'],
+  CRYPTO: 'crypto_spot', BOT: 'crypto_spot',
+  FUT: ['cn_futures', 'hk_futures', 'us_futures'],
+  OPT: ['cn_options', 'hk_options', 'us_options', 'hk_warrant'],
 }
-export function brokersOfType(brokers, t) {
-  const want = ASSET_BROKER_TYPE[t]
-  if (!want) return brokers || []
-  return (brokers || []).filter(b => (b.type || 'A股') === want)
+const listOf = (t) => {
+  const w = ASSET_BROKER_TYPE[t]
+  return Array.isArray(w) ? w : (w ? [w] : [])
 }
 
-// kind: 'stock' | 'etf'. typeHint: 资产类别(同名券商按类型区分时优先取对应类型那条).
-// 找不到券商→内置兜底. 费率原值存储: 单位 % 按百分数(0.025 = 0.025%)折成小数,
-// 其余单位(笔/股/张)按金额口径原样返回.
-export function resolveFee(brokers, brokerName, kind, typeHint) {
-  const list = brokers || []
-  const wantType = ASSET_BROKER_TYPE[typeHint]
-  let matches = brokerName ? list.filter(x => x.name === brokerName) : []
-  if (matches.length > 1 && wantType) {
-    const hit = matches.find(x => (x.type || 'A股') === wantType)
-    if (hit) matches = [hit]
-  }
-  let b = matches[0] || null
-  if (!b) b = null
-  if (!b) return { rate: 0.00025, min: 5 }
-  const conv = (rate, unit) => (unit === '%' ? rate / 100 : rate)
-  return kind === 'etf'
-    ? { rate: conv(b.etf_rate ?? b.stock_rate, b.etf_rate != null ? b.etf_unit : b.stock_unit), min: b.etf_min ?? 0 }   // 基金费率空 = 同股票费率(含单位)
-    : { rate: conv(b.stock_rate, b.stock_unit), min: b.stock_min }
+// 费率档覆盖的小类: applies_to 优先, 自定义档 key 就是小类
+export function feeSubsOf(f) {
+  if (Array.isArray(f?.applies_to) && f.applies_to.length) return f.applies_to
+  return f?.key ? [f.key] : []
 }
-export function estimateFee(amount, brokers, brokerName, kind, typeHint) {
-  const { rate, min } = resolveFee(brokers, brokerName, kind, typeHint)
-  return Math.max((amount || 0) * rate, min)
+const covers = (f, subs) => feeSubsOf(f).some(s => subs.includes(s))
+
+// 下拉按资产类型筛账户: 只看 fee_rate 费率档 applies_to 覆盖的品种; 同名账户只出一次
+export function brokersOfType(brokers, t) {
+  const list = listOf(t)
+  if (!list.length) return brokers || []
+  const seen = new Set()
+  return (brokers || []).filter(b => {
+    if (seen.has(b.name)) return false
+    const ok = (b.fee_rate || []).some(f => covers(f, list))
+    if (ok) seen.add(b.name)
+    return ok
+  })
+}
+
+// 图片压缩: 最长边 maxDim, JPEG 质量 0.85。File → data URL(头像/目录 logo 上传共用)
+export function compressImage(file, maxDim = 256) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onerror = () => reject(new Error('读取文件失败'))
+    reader.onload = () => {
+      const img = new Image()
+      img.onerror = () => reject(new Error('图片解析失败'))
+      img.onload = () => {
+        const scale = Math.min(1, maxDim / Math.max(img.width, img.height))
+        const w = Math.max(1, Math.round(img.width * scale))
+        const h = Math.max(1, Math.round(img.height * scale))
+        const canvas = document.createElement('canvas')
+        canvas.width = w; canvas.height = h
+        canvas.getContext('2d').drawImage(img, 0, 0, w, h)
+        resolve(canvas.toDataURL('image/jpeg', 0.85))
+      }
+      img.src = reader.result
+    }
+    reader.readAsDataURL(file)
+  })
 }

@@ -60,6 +60,16 @@ export function todayPnlOf(r) {
   return (r.mv * r.today / 100) / (1 + r.today / 100)
 }
 
+// 单行已实现盈亏(元): 平仓/赎回的配对盈亏 + 分红, 不在当前浮动里。
+// 股票(A): 后端 /api/portfolio/realized 的 realized_carry(按 code 索引, 由调用方传入);
+// 其它类型(T/O/F/W): 后端 holding 行的 realized_pnl − cycle_realized(本轮浮盈已计入的部分
+// 要剔除, 否则与浮动重复); 现金(M)无已实现。缺失给 0。
+export function realizedOf(row, carry) {
+  if (row.type === 'M') return 0
+  if (row.type === 'A') return carry || 0
+  return (row._raw?.realized_pnl || 0) - (row._raw?.cycle_realized || 0)
+}
+
 // Aggregate by type → totals per group + grand total.
 export function aggregate(rows) {
   // 资产贡献口径: 期货是杠杆交易, 计入总资产的是保证金占用(名义市值×保证金率),
@@ -99,7 +109,7 @@ export function aggregate(rows) {
       fxExposure[currency].fxTime = r.extra?.fxTime || fxExposure[currency].fxTime
       fxExposure[currency].fxSource = r.extra?.fxSource || fxExposure[currency].fxSource
     }
-    g.todayPnl += todayPnlOf(r)
+    g.todayPnl += r.srvToday != null ? r.srvToday : todayPnlOf(r)
   }
   for (const t in groups) {
     const g = groups[t]

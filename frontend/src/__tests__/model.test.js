@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { aggregate, normalizeHolding, todayPnlOf } from '../components/portfolio/model'
+import { aggregate, normalizeHolding, todayPnlOf, realizedOf } from '../components/portfolio/model'
 
 const row = (o) => ({ type: 'A', mv: 0, cost: 0, pnl: 0, today: null, ...o })
 
@@ -84,6 +84,18 @@ describe('aggregate — 分组与合计', () => {
       const hk = row({ type: 'A', mv: 110, today: 10, extra: { market: 'HK' }, _raw: { today_valid: false } })
       expect(todayPnlOf(hk)).toBeCloseTo(10, 9)   // 港股 stale 照计, 行内另行置灰标注
       expect(todayPnlOf(row({ type: 'A', mv: 110, today: null }))).toBe(0)
+    })
+  })
+
+  // 已实现盈亏列与汇总行复用 realizedOf: A 股用后端 carry, 其它类型用 realized−cycle, 现金恒 0
+  describe('realizedOf — 已实现盈亏口径', () => {
+    it('A 股取传入的 carry; 其它类型取 realized_pnl − cycle_realized; 现金为 0; 缺失给 0', () => {
+      expect(realizedOf(row({ type: 'A' }), 1534.38)).toBe(1534.38)
+      expect(realizedOf(row({ type: 'A' }), undefined)).toBe(0)
+      expect(realizedOf(row({ type: 'T', _raw: { realized_pnl: 500, cycle_realized: 200 } }))).toBe(300)
+      expect(realizedOf(row({ type: 'F', _raw: { realized_pnl: 80 } }))).toBe(80)
+      expect(realizedOf(row({ type: 'M', _raw: { realized_pnl: 999 } }))).toBe(0)
+      expect(realizedOf(row({ type: 'O' }))).toBe(0)
     })
   })
 

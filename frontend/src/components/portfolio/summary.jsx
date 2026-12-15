@@ -6,10 +6,11 @@ import { FxHint } from './atoms'
 // ============================================================
 // Summary strip
 // ============================================================
-export function SummaryStrip({ agg, realized, todayPnl, scope = 'ALL' }) {
+export function SummaryStrip({ agg, realized, todayPnl, pnlScope = 'ALL' }) {
   const fxExposure = agg.fxExposure || []
   const realizedTotal = realized?.stock || 0
   const grandPnl = (agg.totalPnl || 0) + realizedTotal
+  const year = new Date().getFullYear()
   const items = [
     {
       label: '总资产',
@@ -18,21 +19,34 @@ export function SummaryStrip({ agg, realized, todayPnl, scope = 'ALL' }) {
       color: 'text-text-bright',
     },
     {
-      label: '总盈亏',
+      label: `总盈亏${pnlScope === 'YEAR' ? '(本年)' : ''}`,
       val: `${grandPnl >= 0 ? '+' : ''}${fmtMoney(grandPnl)}`,
       color: priceColor(grandPnl),
       sub: agg.totalCost > 0 ? `(${fmtPct(grandPnl / agg.totalCost * 100)})` : '',
+      tooltip: (
+        <div className="leading-relaxed space-y-0.5">
+          <div>总盈亏 = 当前浮动 + 已实现{pnlScope === 'YEAR' ? '(本年)' : ''}</div>
+          <div className="text-text-dim">
+            {pnlScope === 'YEAR'
+              ? `本年口径: 今年落袋的平仓事件与分红(≥${year}-01-01) + 当前全部存量的浮动`
+              : '全部口径: 自首次使用起全部平仓事件 + 分红 + 当前全部存量的浮动'}
+          </div>
+        </div>
+      ),
     },
     {
-      label: '已实现盈亏',
+      label: `已实现盈亏${pnlScope === 'YEAR' ? '(本年)' : ''}`,
       val: `${realizedTotal >= 0 ? '+' : ''}${fmtMoney(realizedTotal)}`,
       color: priceColor(realizedTotal),
-      tooltip: realizedTotal !== 0 ? (
+      tooltip: realizedTotal !== 0 || pnlScope === 'YEAR' ? (
         <div className="leading-relaxed">
-          <div className="text-text-bright font-semibold mb-1">已实现盈亏拆分</div>
+          <div className="text-text-bright font-semibold mb-1">已实现盈亏拆分{pnlScope === 'YEAR' ? '(本年)' : ''}</div>
           <div className="font-mono text-[0.7857rem] space-y-0.5">
             {realized?.stock !== 0 && (
-              <div>· 股票(已平仓段+分红) <span className={priceColor(realized.stock)}>{realized.stock >= 0 ? '+' : ''}¥{fmtMoney(realized.stock)}</span></div>
+              <div>· 平仓事件+分红 <span className={priceColor(realized.stock)}>{realized.stock >= 0 ? '+' : ''}¥{fmtMoney(realized.stock)}</span></div>
+            )}
+            {pnlScope === 'YEAR' && (
+              <div className="text-text-muted">按平仓/分红的 trade_date 落在本自然年内统计</div>
             )}
           </div>
         </div>
@@ -42,32 +56,41 @@ export function SummaryStrip({ agg, realized, todayPnl, scope = 'ALL' }) {
       label: '浮动盈亏',
       val: `${(agg.totalPnl || 0) >= 0 ? '+' : ''}${fmtMoney(agg.totalPnl || 0)}`,
       color: priceColor(agg.totalPnl),
+      tooltip: (
+        <div className="leading-relaxed">
+          <div>浮动 = 市值 − 加权平均成本×份额</div>
+          <div className="text-text-dim">卖出不改变成本, 本数字不随平仓跳变; 已实现另列</div>
+        </div>
+      ),
     },
     (() => {
-      // 当日盈亏优先用后端券商口径(含今日清仓的已实现 + 今日新建仓以买入价为基准);
-      // 端点不可用时退回前端的纯市值变动口径, 并把标签退回「今日浮动」以免口径不符。
-      // scope 非 ALL(如期货 tab)时不用后端全组合 total —— 用前端分组口径, 显示该类自己的今日盈亏。
-      const useSrv = scope === 'ALL' && todayPnl && typeof todayPnl.total === 'number'
-      const v = useSrv ? todayPnl.total : agg.totalToday
-      const closedN = useSrv ? (todayPnl.items || []).filter(i => i.closed_today).length : 0
-      const openedN = useSrv ? (todayPnl.items || []).filter(i => i.opened_today).length : 0
+      // 当日盈亏与下方各类资产的今日统计**同一来源**: 每行优先贴后端 per-code 值
+      // (today_pnl.items, 券商现金流口径: 含今日清仓的已实现、今日新建以买入价为基准),
+      // 后端没有的行(如净值滞后)退回前端纯市值口径 → 合计 = Σ可见行, 天然一致。
+      // 后端全组合 total(含今日清仓票) 在 tooltip 里作参照列出。
+      const v = agg.totalToday || 0
+      const useSrv = todayPnl && typeof todayPnl.total === 'number'
+      const closedN = useSrv ? (todayPnl?.items || []).filter(i => i.closed_today).length : 0
+      const openedN = useSrv ? (todayPnl?.items || []).filter(i => i.opened_today).length : 0
       const est = useSrv ? (todayPnl.estimated_part || 0) : 0
       const unk = useSrv ? (todayPnl.unknown || []) : []
+      const diff = useSrv ? Math.round((todayPnl.total - v) * 100) / 100 : 0
       return {
-        label: useSrv ? '今日盈亏' : '今日浮动',
+        label: '今日盈亏',
         val: `${v >= 0 ? '+' : ''}${fmtMoney(v)}`,
         color: priceColor(v),
         note: useSrv && (closedN || openedN)
-          ? [closedN ? `含今日清仓 ${closedN} 笔` : '', openedN ? `新建 ${openedN} 笔` : '']
+          ? [closedN ? `今日清仓 ${closedN} 笔` : '', openedN ? `新建 ${openedN} 笔` : '']
               .filter(Boolean).join(' · ')
           : null,
-        tooltip: useSrv ? (
+        tooltip: (
           <div className="space-y-1.5">
-            <div>当日盈亏 = 现市值 + 今日卖出所得 − 昨收市值 − 今日买入成本</div>
+            <div>当日盈亏 = 现市值 + 今日卖出所得 − 昨收市值 − 今日买入成本(券商口径)</div>
             <div className="text-text-dim">
-              今日清仓的已实现算在内; 今天新建的仓以买入价(而非昨收)为基准。金额含手续费。
+              上方数字 = 当前可见持仓的今日合计(与各类资产行同源);
+              {closedN ? ` 今日清仓 ${closedN} 笔的损益不在合计里, 见下方明细` : '今日无清仓'}
             </div>
-            {(todayPnl.items || []).filter(i => i.today_pnl != null && Math.abs(i.today_pnl) >= 1)
+            {(todayPnl?.items || []).filter(i => i.today_pnl != null && Math.abs(i.today_pnl) >= 1)
               .slice(0, 8).map(i => (
               <div key={i.code} className="flex gap-2 justify-between font-mono text-[0.8214rem]">
                 <span className="text-text-dim">
@@ -80,6 +103,12 @@ export function SummaryStrip({ agg, realized, todayPnl, scope = 'ALL' }) {
                 </span>
               </div>
             ))}
+            {useSrv && Math.abs(diff) >= 0.01 && (
+              <div className="text-text-muted text-[0.7857rem]">
+                全组合口径(含今日清仓)合计 {todayPnl.total >= 0 ? '+' : ''}{fmtMoney(todayPnl.total)},
+                与上方差额 {diff >= 0 ? '+' : ''}{fmtMoney(diff)} 来自今日清仓票
+              </div>
+            )}
             {est !== 0 && (
               <div className="text-text-muted text-[0.7857rem]">
                 其中 {fmtMoney(est)} 来自净值 T+1 的场外基金, 按底层代理估, 净值公布后修正
@@ -91,7 +120,7 @@ export function SummaryStrip({ agg, realized, todayPnl, scope = 'ALL' }) {
               </div>
             )}
           </div>
-        ) : null,
+        ),
       }
     })(),
   ]

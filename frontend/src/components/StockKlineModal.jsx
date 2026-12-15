@@ -51,9 +51,10 @@ export default function StockKlineModal({ holding, onClose }) {
       // 买卖点流水走 portfolio actions。
       const actUrl = `/api/portfolio/${encodeURIComponent(code)}/actions`
       fetchJSON(actUrl).catch(() => []).then(a => {
-        // 份额拆分后 K 线是前复权标度: 标记优先用后端算的 adj_price/adj_shares; SPLIT 不打点
+        // 份额拆分后 K 线是前复权标度: 标记优先用后端算的 adj_price/adj_shares; 拆合股不打点
         const raw = Array.isArray(a) ? a : (a?.actions || [])
-        setActions(raw.filter(x => x.action_type !== 'SPLIT').map(x => ({
+        const SPLIT_SET = new Set(['SPLIT', 'STOCK_SPLIT', 'REVERSE_SPLIT'])
+        setActions(raw.filter(x => !SPLIT_SET.has(x.action_type)).map(x => ({
           ...x,
           price: x.adj_price ?? x.price ?? x.unit_price,
           shares: x.adj_shares ?? x.shares,

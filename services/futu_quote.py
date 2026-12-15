@@ -5,7 +5,7 @@
   low_price/prev_close_price/volume/turnover, update_time 毫秒时间戳→北京时间落库)。
   标的信息(instruments)在 services/instruments.py; REST 公共层(鉴权/配置)在 services/futu_auth.py。
 - code 格式: 项目标准码是「代码.市场」(00700.HK / SNDK.US), futu 是「市场.代码」(HK.00700)。
-  转换收在本模块: 请求前用 symbol_dict 的 suffix+ticker 拼接成 futu 码(查不到段交换兜底),
+  转换收在本模块: 请求前用标准码段位+ticker 拼接成 futu 码(查不到段交换兜底),
   响应转回标准码 —— futu 码绝不写数据库(见 _futu_symbol_map/_std_code)。
 - 鉴权: futu_auth 统一选择(OAuth Bearer 优先, 其次 API Key 签名)。
 - 所有请求 best-effort: 未配置/网络错误 → 返回 [], 不连累持仓页; -12011(限流)进 60s 冷却。
@@ -106,7 +106,7 @@ async def dividends_sync(futu_code: str) -> Optional[list[dict]]:
 # 标准码是「代码.市场」(00700.HK / SNDK.US, 与 symbol_dict/ths/tickflow 同构); futu 是
 # 「市场.代码」(HK.00700)。转换只发生在本模块内: 请求前把标准码翻成 futu 码, 响应转回
 # 标准码后才进 QuoteRow/落库链 —— futu 码任何形态都不写数据库。
-_FUTU_MARKETS = ("HK", "US", "JP", "SH", "SZ")     # symbol_dict.suffix 允许拼接的市场段位
+_FUTU_MARKETS = ("HK", "US", "JP", "SH", "SZ", "BJ")   # 标准码段位 / exchange.futu 后缀
 
 
 def _std_code(futu_code: str) -> str:
@@ -116,7 +116,7 @@ def _std_code(futu_code: str) -> str:
         mkt, body = c.split(".", 1)
         if mkt == "HK" and body.isdigit():
             body = body.zfill(5)                   # futu 有时不带前导零(如 HK.700)
-        if mkt in ("HK", "US", "JP") and body:
+        if mkt in _FUTU_MARKETS and body:
             return f"{body}.{mkt}"
     return c
 
@@ -128,30 +128,33 @@ def _to_futu_code(code: str) -> str:
         body, mkt = c.split(".", 1)
         if mkt == "HK" and body.isdigit():
             body = body.zfill(5)
-        if mkt in ("HK", "US", "JP") and body:
+        if mkt in _FUTU_MARKETS and body:
             return f"{mkt}.{body}"
     return c
 
 
 async def _futu_symbol_map(codes: list[str]) -> dict[str, str]:
-    """标准码 → futu 码。口径: symbol_dict 的 suffix+ticker 拼接(00700.HK →
-    suffix='HK' + ticker='00700' → HK.00700); 底稿查不到/段位不可信的码走段交换兜底。"""
+    """标准码 → futu 码。symbol_dict 已无 suffix: 优先用标准码段位,
+    段位不可信时用 exchange_mic → exchange 表的 futu 后缀; 最后才段交换兜底。"""
     std = sorted({str(x or "").strip().upper() for x in codes} - {""})
     if not std:
         return {}
     out: dict[str, str] = {}
     try:
         from database import get_db
+        from services.exchange_map import resolve_source_code
         db = await get_db()
         try:
             cur = await db.execute(
-                "SELECT code, ticker, suffix FROM symbol_dict WHERE UPPER(code) = ANY(?)", (std,))
-            for code, ticker, ex in await cur.fetchall():
+                "SELECT code, ticker, exchange_mic FROM symbol_dict WHERE UPPER(code) = ANY(?)", (std,))
+            for code, ticker, mic in await cur.fetchall():
                 c = str(code or "").strip().upper()
                 ticker = str(ticker or "").strip().upper()
-                ex = str(ex or "").strip().upper()
-                if c and ticker and ex in _FUTU_MARKETS:
-                    out[c] = f"{ex}.{ticker}"
+                mkt = c.rsplit(".", 1)[1].upper() if "." in c else ""
+                if mkt not in _FUTU_MARKETS and mic:
+                    mkt = str(await resolve_source_code(str(mic), "futu") or "").strip().upper()
+                if c and ticker and mkt in _FUTU_MARKETS:
+                    out[c] = f"{mkt}.{ticker}"
         finally:
             await db.close()
     except Exception as e:
@@ -255,7 +258,7 @@ def _quote_currency(std_code: str) -> str:
 async def snapshot_rows(codes: list[str]) -> list[QuoteRow]:
     """futu 报价源适配器: 标准码(00700.HK / SNDK.US) → 规范 QuoteRow。
 
-    代码转换收在本模块: 请求前经 _futu_symbol_map(symbol_dict suffix+ticker 拼接,
+    代码转换收在本模块: 请求前经 _futu_symbol_map(标准码段位+ticker 拼接,
     段交换兜底)翻成 futu 码, 响应码转回标准码 —— futu 码绝不落库。
     契约: 不抛异常 —— 未配置/鉴权失败/OpenAPI 报错/部分码无数据, 都表现为该码不在返回里,
     派发层据此把缺码交给链上的下一个源(兜底)。

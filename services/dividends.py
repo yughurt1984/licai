@@ -59,7 +59,7 @@ async def futu_dividends_sync(futu_code: str) -> list[dict] | None:
             headers = {}                      # 签名失败按匿名试(文档示例免鉴权)
 
 
-    def _req() -> Optional[list]:
+    def _req() -> list | None:
         r = futu_auth._session.get((cfg.get("host") or futu_auth.DEFAULT_HOST) + path,
                                    headers=headers or None, timeout=10)
         if r.status_code != 200:
@@ -218,8 +218,8 @@ def shares_before(actions: list, day: str, fractional: bool = False) -> float:
     """除净日前一个交易日收盘时的持股: 回放 trade_date < day 的买卖/送股/拆合股流水。
     fractional=True(美股碎股)时保留 4 位小数, 合股零头也留着; 否则取整(零头折现金)。
     注: 建仓种子已统一为 OPEN/CLOSE(+direction), 与 BUY/SELL 同为增持/减持口径。"""
-    from services.position_ledger import ACQUIRE, RELEASE, SPLIT, split_ratio
-    acq, rel = ACQUIRE | {"OPEN"}, RELEASE | {"CLOSE"}
+    from services.position_ledger import ACQUIRE, RELEASE, SPLIT_TYPES, split_ratio
+    acq, rel = ACQUIRE, RELEASE
     sh = 0.0
     for a in sorted(actions, key=lambda a: (str(a.get("trade_date") or a.get("created_at") or "")[:10], a.get("id") or 0)):
         d = str(a.get("trade_date") or a.get("created_at") or "")[:10]
@@ -230,7 +230,7 @@ def shares_before(actions: list, day: str, fractional: bool = False) -> float:
             sh += float(a.get("shares") or 0)
         elif t in rel:
             sh = max(0.0, sh - float(a.get("shares") or 0))
-        elif t == SPLIT:
+        elif t in SPLIT_TYPES:
             sh = sh * (split_ratio(a) or 1)
             if not fractional:
                 sh = float(int(sh + 1e-6))
@@ -262,7 +262,7 @@ def _recorded_ex_dates(events: list[dict], actions: list) -> set:
     手记/自动写过的都算 —— 这是自动落账的去重键, 重跑不会双记。"""
     taken = set()
     for a in actions:
-        if (a.get("action_type") or "").upper() != "DIVIDEND":
+        if (a.get("action_type") or "").upper().replace("-", "_") not in ("DIVIDEND", "C_DIVIDEND"):
             continue
         d = str(a.get("trade_date") or a.get("created_at") or "")[:10]
         try:
@@ -339,12 +339,13 @@ async def sync_dividends(only_code: str | None = None) -> dict:
             if code.endswith((".HK", ".US", ".JP")):   # 港/美/日股按派息日汇率折 CNY
                 fx = await asyncio.to_thread(code_fx_on, code, pay)
             await add_position_action(
-                code, "DIVIDEND", ps, sh,
+                code, "C-DIVIDEND", ps, sh,
                 trade_date=pay,
                 note=f"分红自动同步 ({e.get('source') or 'source'}: 除净 {ex})",
                 fee=None,                      # 不建税模型: 金额/费可在流水编辑里手改
                 fx_rate=fx,
                 direction=hdir,
+                name=h.get("stock_name"),
             )
             written.append({"stock_code": code, "ex_date": ex, "shares": sh,
                             "per_share": ps, "amount": round(ps * sh, 2), "trade_date": pay})

@@ -4,6 +4,7 @@ import { fmtMoney, fmtPct, priceColor } from '../../helpers'
 import { BrokerChip, ExchangeChip, FxHint, MarketChip, RowActions, TodayPulse, TypeChip, TypeMiniInfo, WeightBar } from './atoms'
 import { TYPE_COLOR } from './constants'
 import { formatCurrencyMoney } from './helpers'
+import { realizedOf } from './model'
 
 // 交易方向徽标(做多=涨向色 / 做空=跌向色): 颜色跟显示设置的红涨绿跌配置走 ——
 // 红涨绿跌时 做多=红/做空=绿, 绿涨红跌时对调。用 --color-up/--color-down 变量即自动跟随。
@@ -146,28 +147,21 @@ export function HoldingRow({ row, isLast, hovered, onHover, totalMv, carry, hasT
           <span className={`font-mono text-[0.7857rem] opacity-85 ${priceColor(row.pnlPct)}`}>
             {row.pnlPct != null ? fmtPct(row.pnlPct) : ''}
           </span>
-          {row.type === 'A' && Math.abs(carry || 0) > 0.5 && (() => {
-            const total = (row.pnl || 0) + carry
-            return (
-              <Tooltip content="全周期真实盈亏 = 当前持仓浮动 + 历史已实现(清仓段/部分卖出)。清仓后又买回的票, 行内浮动只算这手, 这里把历史亏赚补回来。">
-                <div className={`font-mono text-[0.7857rem] ${priceColor(total)} opacity-90 cursor-help`}>
-                  真实 {total >= 0 ? '+' : ''}{fmtMoney(total)}
-                </div>
-              </Tooltip>
-            )
-          })()}
-          {row.type !== 'A' && row.type !== 'M' && Math.abs((row._raw?.realized_pnl || 0) - (row._raw?.cycle_realized || 0)) > 0.5 && (() => {
-            const total = (row.pnl || 0) + (row._raw.realized_pnl || 0) - (row._raw.cycle_realized || 0)
-            return (
-              <Tooltip content="全周期真实盈亏 = 当前浮动 + 已实现(卖出/赎回的配对盈亏 + 利息分红)。卖掉部分的亏赚不在浮动里, 这里补齐——卖亏了再低位买回时, 浮动转正但真实口径仍记着那笔亏。">
-                <div className={`font-mono text-[0.7857rem] ${priceColor(total)} opacity-90 cursor-help`}>
-                  真实 {total >= 0 ? '+' : ''}{fmtMoney(total)}
-                </div>
-              </Tooltip>
-            )
-          })()}
         </>
       )}
+    </div>
+    {/* 已实现盈亏(独立列): 平仓/赎回配对盈亏 + 分红, 与浮动盈亏相加 = 全周期真实盈亏 */}
+    <div className="text-right flex flex-col items-end">
+      {(row.type !== 'M') && Math.abs(realizedOf(row, carry)) > 0.5 && (() => {
+        const r = realizedOf(row, carry)
+        return (
+          <Tooltip content="已实现盈亏 = 卖出/赎回的配对盈亏 + 利息分红, 不在当前浮动盈亏里。与浮动盈亏相加即全周期真实盈亏。">
+            <span className={`font-mono text-[0.9643rem] font-semibold tabular-nums ${priceColor(r)} cursor-help`}>
+              {r >= 0 ? '+' : ''}{fmtMoney(r)}
+            </span>
+          </Tooltip>
+        )
+      })()}
     </div>
     <div className="text-right">
       {row.type === 'M' && row.extra?.dailyInterestEst ? (
