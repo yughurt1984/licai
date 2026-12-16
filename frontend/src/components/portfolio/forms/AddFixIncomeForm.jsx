@@ -4,6 +4,7 @@ import { fetchJSON } from '../../../hooks/useApi'
 import Tooltip from '../../Tooltip'
 import { currencySymbol } from '../helpers'
 import { AssetClassPicker, useAssetClass } from './AssetClassPicker'
+import { TradePicker } from '../atoms'
 
 // ============================================================
 // AddFixIncomeForm — 固定收益添加表单 (理财 / 债券全谱系), 仅处理 W 桶。
@@ -72,6 +73,8 @@ export function AddFixIncomeForm({ sub, onDone, onCancel, brokers = [] }) {
   const [accrued, setAccrued] = useState('')         // 应计利息(每张); 净价交易债券必填项之外的可选项
   const [shares, setShares] = useState('')           // 份额(张), 10 张 = 1 手
   const [fee, setFee] = useState('')                 // 税费 ¥ (后端 fee-estimate 实时估算, 可覆盖)
+  const [trade, setTrade] = useState('OPEN')         // 市价债券统一开仓/平仓
+  const [direction, setDirection] = useState('LONG')
   const [feeTouched, setFeeTouched] = useState(false)
   const [selectedBroker, setSelectedBroker] = useState('')
   // 期限 ↔ 到期日互推: 手填过哪头就不再动哪头(程序回填不碰 touched 标记)
@@ -85,7 +88,7 @@ export function AddFixIncomeForm({ sub, onDone, onCancel, brokers = [] }) {
     if (maturityTouched.current || !t || t <= 0 || !valueDate) return
     const d = new Date(`${valueDate}T00:00:00`)
     d.setDate(d.getDate() + t)
-    setMaturityDate(d.toISOString().slice(0, 10))
+    setMaturityDate(d.toISOString().slice(0, 10)) // eslint-disable-line react-hooks/set-state-in-effect
   }, [termDays, valueDate, isQuote])
 
   // 到期日 → 期限 (期限没手填过; 仅 yield 模式)
@@ -93,7 +96,7 @@ export function AddFixIncomeForm({ sub, onDone, onCancel, brokers = [] }) {
     if (isQuote) return
     if (termTouched.current || !maturityDate || !valueDate) return
     const diff = Math.round((new Date(`${maturityDate}T00:00:00`) - new Date(`${valueDate}T00:00:00`)) / 86400000)
-    if (Number.isFinite(diff) && diff > 0) setTermDays(String(diff))
+    if (Number.isFinite(diff) && diff > 0) setTermDays(String(diff)) // eslint-disable-line react-hooks/set-state-in-effect
   }, [maturityDate, valueDate, isQuote])
 
   // ── quote 模式: 债券数值派生 ──
@@ -115,7 +118,7 @@ export function AddFixIncomeForm({ sub, onDone, onCancel, brokers = [] }) {
   useEffect(() => { feeTouchedRef.current = feeTouched }, [feeTouched])
   useEffect(() => {
     // 换代码/小类 → 重置为自动估算
-    setFeeTouched(false)
+    setFeeTouched(false) // eslint-disable-line react-hooks/set-state-in-effect
   }, [code, matched?.sub_assets_type])
   useEffect(() => {
     if (!isQuote) return
@@ -125,12 +128,13 @@ export function AddFixIncomeForm({ sub, onDone, onCancel, brokers = [] }) {
       try {
         const q = await fetchJSON(`/api/portfolio/fee-estimate?stock_code=${encodeURIComponent(fullCode)}` +
           `&price=${quotePrice}&shares=${sNum}&broker=${encodeURIComponent(selectedBroker || '')}` +
-          `&action=BUY&trade_date=${encodeURIComponent(valueDate || '')}`)
+          `&action=${(trade === 'OPEN') !== (direction === 'SHORT') ? 'OPEN' : 'CLOSE'}` +
+        `&trade_date=${encodeURIComponent(valueDate || '')}`)
         if (q?.fee != null && !feeTouchedRef.current) setFee(String(q.fee))
       } catch { /* 估算失败就留空(后端按费率自动算兜底) */ }
     }, 300)
     return () => clearTimeout(t)
-  }, [isQuote, code, quotePrice, sNum, selectedBroker, valueDate])
+  }, [isQuote, code, quotePrice, sNum, selectedBroker, valueDate, trade, direction])
 
   // ── quote 模式: 债券代码自动查名(防抖 + 只认最后一次, 同 AddAShareForm) ──
   // 两级: ① PG 搜股底表(symbol_dict, 本地零联网) ② 底表没有 → instruments 源(命中后端登记底稿)。
@@ -143,7 +147,7 @@ export function AddFixIncomeForm({ sub, onDone, onCancel, brokers = [] }) {
     if (!isQuote) return
     const c = code.trim().split('.')[0]      // 兼容带后缀的输入, 查询一律用裸码
     clearTimeout(lookupTimer.current)
-    if (!/^\d{5,6}$/.test(c)) { setNameLooking(false); return }
+    if (!/^\d{5,6}$/.test(c)) { setNameLooking(false); return } // eslint-disable-line react-hooks/set-state-in-effect
     const seq = ++lookupSeq.current
     lookupTimer.current = setTimeout(async () => {
       setNameLooking(true)
@@ -169,22 +173,38 @@ export function AddFixIncomeForm({ sub, onDone, onCancel, brokers = [] }) {
     if (isQuote) {
       // 市价债券 → 持仓账本(holdings): 口径同股票 —— 成本价 = 每张支付价(全价口径), 真实每张支付
       if (!code.trim()) return alert('请输入债券代码')
-      if (quotePrice == null || !(quotePrice > 0)) return alert(isNetPrice ? '请输入买入净价' : '请输入买入价格')
+      if (quotePrice == null || !(quotePrice > 0)) {
+        return alert(trade === 'CLOSE' ? '请输入平仓价格' : (isNetPrice ? '请输入买入净价' : '请输入买入价格'))
+      }
       if (!(sNum > 0)) return alert('请输入数量(张)')
       try {
-        await fetchJSON('/api/portfolio', {
-          method: 'POST',
-          body: JSON.stringify({
-            stock_code: code.trim().toUpperCase(),
-            stock_name: name.trim(),
-            shares: sNum,
-            cost_price: dirtyPrice,               // 全价落库: 持仓成本 = 实际支付
-            fee: feeNum > 0 ? feeNum : undefined,
-            trade_date: valueDate || undefined,
-            broker: selectedBroker || null,
-            sub_assets_type: matched.sub_assets_type,
-          }),
-        })
+        if (trade === 'CLOSE') {
+          await fetchJSON(`/api/portfolio/${encodeURIComponent(code.trim().toUpperCase())}/actions`, {
+            method: 'POST',
+            body: JSON.stringify({
+              action_type: 'CLOSE', direction,
+              price: dirtyPrice, shares: sNum,
+              fee: feeNum > 0 ? feeNum : undefined,
+              trade_date: valueDate || undefined,
+              broker: selectedBroker || null, note: '',
+            }),
+          })
+        } else {
+          await fetchJSON('/api/portfolio', {
+            method: 'POST',
+            body: JSON.stringify({
+              stock_code: code.trim().toUpperCase(),
+              stock_name: name.trim(),
+              shares: sNum,
+              cost_price: dirtyPrice,               // 全价落库: 持仓成本 = 实际支付
+              fee: feeNum > 0 ? feeNum : undefined,
+              trade_date: valueDate || undefined,
+              broker: selectedBroker || null,
+              sub_assets_type: matched.sub_assets_type,
+              direction,
+            }),
+          })
+        }
       } catch (e) { return alert(e.message || '保存失败') }
       onDone?.()
       // 添加完成后再发起行情查询: 冷启动该标的报价 + write-through 落库, 持仓页刷新即有价
@@ -327,9 +347,11 @@ export function AddFixIncomeForm({ sub, onDone, onCancel, brokers = [] }) {
           价格口径按中类(A股规则): 交易所债=净价+应计→全价(自动); 可转债=全价直接报价。 */}
       {isQuote && (
         <>
+          <TradePicker actionType={trade} direction={direction}
+            onAction={setTrade} onDirection={setDirection} inp={inp} />
           <div className="flex flex-col gap-1">
             <label className="text-[0.7857rem] text-text-dim">
-              {isNetPrice ? '买入净价' : '买入价格'} <span className="text-text-muted text-[0.7143rem]">{curSymbol}</span>
+              {trade === 'CLOSE' ? `平仓价 ${curSymbol}` : (isNetPrice ? `买入净价 ${curSymbol}` : `买入价格 ${curSymbol}`)}
             </label>
             <input type="number" className={`${inp} w-24 font-mono`}
               placeholder={isNetPrice ? '101.50' : '113.50'} step={0.0001} value={unitPrice}
@@ -387,7 +409,7 @@ export function AddFixIncomeForm({ sub, onDone, onCancel, brokers = [] }) {
               onChange={e => { setFeeTouched(true); setFee(e.target.value) }} />
           </div>
           <div className="flex flex-col gap-1">
-            <label className="text-[0.7857rem] text-text-dim">买入日期</label>
+            <label className="text-[0.7857rem] text-text-dim">{trade === 'CLOSE' ? '平仓日期' : '买入日期'}</label>
             <input type="date" className={`${inp} w-36 font-mono`}
               value={valueDate || ''} onChange={e => setValueDate(e.target.value)} />
           </div>
@@ -402,7 +424,7 @@ export function AddFixIncomeForm({ sub, onDone, onCancel, brokers = [] }) {
       )}
 
       <button onClick={submit} className="px-4 py-1.5 rounded-md bg-accent text-bg font-medium text-[0.9286rem] hover:opacity-90 cursor-pointer">
-        保存
+        {trade === 'CLOSE' ? '平仓' : '保存'}
       </button>
       <button onClick={onCancel}
         className="px-3 py-1.5 rounded-md border border-border text-text-dim text-[0.9286rem] hover:text-text cursor-pointer">

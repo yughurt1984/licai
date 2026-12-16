@@ -88,7 +88,7 @@ CREATE TABLE IF NOT EXISTS holdings (
     trade_amount SMALLINT,               -- 期货/期权每手乘数, 关联 symbol_dict.trade_amount
     trade_at TIMESTAMPTZ,                -- 建仓时间
     created_at TIMESTAMPTZ DEFAULT now(),
-    UNIQUE (user_id, code, direction)    -- 同代码多空各一行; 股票 direction NULL 互不冲突
+    UNIQUE (user_id, broker_account_id, code, direction) -- 同券商同方向一行; 不同券商可持有同一标的
 );
 
 CREATE TABLE IF NOT EXISTS trade_log (
@@ -1046,20 +1046,23 @@ async def get_all_holdings() -> list[dict]:
     return rows
 
 
-async def get_holding(stock_code: str, direction: str | None = None, strict: bool = False) -> dict | None:
+async def get_holding(stock_code: str, direction: str | None = None, strict: bool = False,
+                      broker_account_id: int | None = None) -> dict | None:
     """direction=None: 无方向的第一行(普通股票/多头, 股票场景); 'LONG'/'SHORT': 精确匹配方向行。
 
-    股票做空后同代码会有 多(NULL) + 空(SHORT) 两行: 不带方向的调用(加仓/流水/行情等)
-    必须落在多头行上, 所以先按 direction IS NULL 找, 找不到再退回任意第一行
-    (兼容已清仓删行/旧数据)。strict=True 关掉这个兜底(建仓查重用 —— 开多头时
-    只该看多头行在不在, 兜底会把空头行误判成"已存在")。
+    broker_account_id 给出时只看该资金账户的行 —— 不同券商可持有同一标的。
+    股票做空后同代码会有 多(LONG) + 空(SHORT) 两行: 不带方向的调用(流水/行情等)
+    先按 direction IS NULL 找, 找不到再退回任意第一行(兼容旧数据)。
+    strict=True 关掉这个兜底(建仓查重用, 避免另一方向误判成已存在)。
     """
     db = await get_db()
+    acct = "" if broker_account_id is None else " AND h.broker_account_id IS NOT DISTINCT FROM ?"
+    params = (broker_account_id,) if broker_account_id is not None else ()
     try:
         if direction is None:
             cursor = await db.execute(
-                f"SELECT {_HOLDING_SELECT} {_HOLDING_JOIN} WHERE h.user_id = ? AND h.code = ? AND h.direction IS NULL LIMIT 1",
-                (_uid(), stock_code))
+                f"SELECT {_HOLDING_SELECT} {_HOLDING_JOIN} WHERE h.user_id = ? AND h.code = ? "
+                "AND h.direction IS NULL" + acct + " LIMIT 1", (_uid(), stock_code, *params))
             row = await cursor.fetchone()
             if row:
                 row = dict(row)
@@ -1070,11 +1073,13 @@ async def get_holding(stock_code: str, direction: str | None = None, strict: boo
             if strict:
                 return None
             cursor = await db.execute(
-                f"SELECT {_HOLDING_SELECT} {_HOLDING_JOIN} WHERE h.user_id = ? AND h.code = ? LIMIT 1", (_uid(), stock_code))
+                f"SELECT {_HOLDING_SELECT} {_HOLDING_JOIN} WHERE h.user_id = ? AND h.code = ?" + acct +
+                " LIMIT 1", (_uid(), stock_code, *params))
         else:
             cursor = await db.execute(
-                f"SELECT {_HOLDING_SELECT} {_HOLDING_JOIN} WHERE h.user_id = ? AND h.code = ? AND h.direction IS NOT DISTINCT FROM ?",
-                (_uid(), stock_code, direction_to_db(direction)))
+                f"SELECT {_HOLDING_SELECT} {_HOLDING_JOIN} WHERE h.user_id = ? AND h.code = ? "
+                "AND h.direction IS NOT DISTINCT FROM ?" + acct,
+                (_uid(), stock_code, direction_to_db(direction), *params))
         row = await cursor.fetchone()
         if not row:
             return None

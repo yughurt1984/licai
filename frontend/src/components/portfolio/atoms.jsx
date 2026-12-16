@@ -284,9 +284,47 @@ export function TypeMiniInfo({ row }) {
 }
 
 // ============================================================
+// 统一交易录入: 交易类型(开仓/平仓) + 多空方向
+// 多空颜色跟随显示设置的 --color-up/--color-down, 不再写死 bull/bear。
+// ============================================================
+export function TradePicker({ actionType, direction, onAction, onDirection, inp = '', disableShort = false }) {
+  const btn = (active, tone) => ({
+    ...(active
+      ? { background: tone === 'up' ? 'var(--color-up-bg)' : 'var(--color-down-bg)',
+          color: tone === 'up' ? 'var(--color-up)' : 'var(--color-down)',
+          borderColor: tone === 'up' ? 'var(--color-up)' : 'var(--color-down)' }
+      : {}),
+  })
+  return (
+    <>
+      <div className="flex flex-col gap-1">
+        <label className="text-[0.7857rem] text-text-dim">交易</label>
+        <select className={inp} value={actionType || 'OPEN'}
+          onChange={e => onAction?.(e.target.value)}>
+          <option value="OPEN">开仓</option>
+          <option value="CLOSE">平仓</option>
+        </select>
+      </div>
+      <div className="flex flex-col gap-1">
+        <label className="text-[0.7857rem] text-text-dim">方向</label>
+        <div className="flex gap-1">
+          <button type="button" onClick={() => onDirection?.('LONG')}
+            className="px-2.5 py-1.5 rounded-md text-[0.8571rem] font-semibold border border-border text-text-dim hover:text-text transition-colors cursor-pointer"
+            style={btn(direction !== 'SHORT', 'up')}>多 (买多)</button>
+          <button type="button" disabled={disableShort}
+            onClick={() => onDirection?.('SHORT')}
+            className={`px-2.5 py-1.5 rounded-md text-[0.8571rem] font-semibold border border-border text-text-dim hover:text-text transition-colors ${disableShort ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'}`}
+            style={btn(direction === 'SHORT', 'down')}>空 (卖空)</button>
+        </div>
+      </div>
+    </>
+  )
+}
+
+// ============================================================
 // Hover action buttons
 // ============================================================
-export function RowActions({ row, visible, onEdit, onHistory, onRemove, onAddLot, onReduceLot, onShowActions, onCloseLot }) {
+export function RowActions({ row, visible, onEdit, onHistory, onRemove, onShowActions }) {
   // 桌面: hover 才显示 (opacity 控制); 移动: 始终显示, 1 字按钮
   // 统一四按钮口径(按期货样式): 证券类=开仓|买入 / 平仓|卖出 / 流水 / 删除
   const btnBase = 'rounded border border-border-med bg-surface-2 text-text-dim ' +
@@ -309,16 +347,16 @@ export function RowActions({ row, visible, onEdit, onHistory, onRemove, onAddLot
     actions.push({ short: '史', label: '流水', fn: () => onHistory?.(row._raw) })
     actions.push({ short: '删', label: '删除', fn: () => onRemove?.(row), danger: true })
   } else if (row.type === 'T' || row.type === 'O') {
-    // 期货/期权: 开仓(同向 OPEN) / 平仓(CLOSE) / 流水 / 删除
-    actions.push({ short: '开', label: '开仓', fn: () => onAddLot?.(row) })
-    actions.push({ short: '平', label: '平仓', fn: () => onCloseLot?.(row) })
+    // 期货/期权: 统一开仓/平仓流水, 不再有「加仓/平仓」专用弹窗
+    actions.push({ short: '开', label: '开仓', fn: () => onHistory?.(row._raw, 'OPEN') })
+    actions.push({ short: '平', label: '平仓', fn: () => onHistory?.(row._raw, 'CLOSE') })
     actions.push({ short: '史', label: '流水', fn: () => onHistory?.(row._raw) })
     actions.push({ short: '删', label: '删除', fn: () => onRemove?.(row), danger: true })
   } else {
-    // 场外(基金/加密/理财等): 买入=加仓 / 卖出=减仓 / 流水 / 删除
+    // 场外(基金/加密/理财等): 也统一用 开仓/平仓 流水
     if (row.type === 'F' || row.type === 'C' || row.type === 'W') {
-      actions.push({ short: '买', label: '买入', fn: () => onAddLot?.(row) })
-      actions.push({ short: '卖', label: '卖出', fn: () => onReduceLot?.(row) })
+      actions.push({ short: '开', label: '开仓', fn: () => onHistory?.(row._raw, 'OPEN') })
+      actions.push({ short: '平', label: '平仓', fn: () => onHistory?.(row._raw, 'CLOSE') })
       const pendingN = row._raw?.pending_actions_count || 0
       const histLabel = pendingN > 0 ? `流水 (${pendingN}!)` : '流水'
       actions.push({ short: pendingN > 0 ? `史${pendingN}` : '史', label: histLabel,
@@ -375,13 +413,11 @@ export function AllocationDonut({ groups, totalMv }) {
   const cx = size / 2
   const circ = 2 * Math.PI * r
   const order = TYPE_ORDER.filter(t => groups[t])
-  let offset = 0
-  const arcs = order.map(type => {
+  const arcs = order.map((type, i) => {
     const frac = groups[type].weight
     const length = frac * circ
-    const arc = { type, frac, length, offset, color: TYPE_COLOR[type] }
-    offset += length
-    return arc
+    const offset = order.slice(0, i).reduce((sum, p) => sum + groups[p].weight * circ, 0)
+    return { type, frac, length, offset, color: TYPE_COLOR[type] }
   })
   // 饼图是"图": 文字用固定 px, 与 canvas 图表同口径 —— 不随显示设置的字体大小档缩放,
   // 否则换字体档会改变图内排版(数字样式保持稳定)。

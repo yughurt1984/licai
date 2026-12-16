@@ -5,6 +5,7 @@ import Tooltip from '../../Tooltip'
 import { KEY_TO_ASSET_TYPE } from '../constants'
 import { currencySymbol } from '../helpers'
 import { AssetClassPicker, useAssetClass } from './AssetClassPicker'
+import { TradePicker } from '../atoms'
 
 // ============================================================
 // AddFundForm — 基金添加表单(场内 ETF/LOF / 场外开放式 / REITs), 仅处理 F。
@@ -63,6 +64,7 @@ export function AddFundForm({ sub, typeKey, onDone, onCancel, brokers = [] }) {
   // 方向(参考股票/期货表单): 多头=普通行(买入/申购语义); 空头=SHORT 行(卖出开仓)。
   // 仅海外场内基金支持做空; 中国基金/场外基金不可做空(见下方 canShort)。
   const [direction, setDirection] = useState('LONG')
+  const [trade, setTrade] = useState('OPEN')
   // FUND 细分类型(记账口径)由分类小类推导: etf(场内, 市价) / open(场外, NAV T+1) / reits(场内, tickflow)。
   // 小类没匹配到(目录在加载)时按代码段位兜底, 与老逻辑一致。
   const fundKind = matched ? fundKindOfSub(matched.sub_assets_type)
@@ -159,39 +161,51 @@ export function AddFundForm({ sub, typeKey, onDone, onCancel, brokers = [] }) {
     const effCost = (!cost && isInlineFund && parseFloat(shares) > 0 && parseFloat(unitPrice) > 0)
       ? (parseFloat(shares) * parseFloat(unitPrice) + (parseFloat(fee) || 0)).toFixed(2)
       : cost
-    const pxLabel = direction === 'SHORT' ? '开仓价' : '买入单价'
+    const pxLabel = trade === 'CLOSE' ? '平仓价' : (direction === 'SHORT' ? '开仓价' : '买入单价')
     if (!effCost) return alert(isInlineFund ? `请输入${pxLabel}和份额` : '请输入申购金额')
     if (isInlineFund && !(parseFloat(unitPrice) > 0)) return alert(`请输入${pxLabel}`)
     if (isInlineFund && !(parseFloat(shares) > 0)) return alert('请输入份额')
-    if (isOtcFund && !(amt > 0)) return alert('请输入申购金额')
-    if (isOtcFund && !confShares) return alert('请输入申购净值(确认份额=净申购金额÷净值)')
+    if (isOtcFund && trade === 'OPEN' && !(amt > 0)) return alert('请输入申购金额')
+    if (isOtcFund && trade === 'OPEN' && !confShares) return alert('请输入申购净值(确认份额=净申购金额÷净值)')
     if (!code || !name) return alert('代码/名称必填')
 
     // ── 全部基金 → 持仓账本(holdings/position_actions): 口径同股票 ──
     // 成本价 = 买入单价(场内)或申购净值(场外, 同在 unitPrice 字段), 后端按综合成本法重算; 小类透传
-    const _shares = isOtcFund ? (confShares || 0) : parseFloat(shares || 0)
+    const _shares = (isOtcFund && trade === 'OPEN') ? (confShares || 0) : parseFloat(shares || 0)
     const _costPrice = parseFloat(unitPrice || 0)
-    const _fee = isOtcFund
+    const _fee = isOtcFund && trade === 'OPEN'
       ? (fundFee != null && fundFee > 0.005 ? parseFloat(fundFee.toFixed(2)) : undefined)
-      : isInlineFund && parseFloat(fee) > 0 ? parseFloat(fee) : undefined
+      : parseFloat(fee) > 0 ? parseFloat(fee) : undefined
     // 场外基金代码存档带 .OF 后缀(019144 → 019144.OF); 场内原样
     const storedCode = isOtcFund && /^\d{6}$/.test(code.trim()) ? `${code.trim()}.OF` : code.trim()
     try {
-      await fetchJSON('/api/portfolio', {
-        method: 'POST',
-        body: JSON.stringify({
-          stock_code: storedCode,
-          stock_name: name.trim(),
-          shares: _shares,
-          cost_price: _costPrice,
-          fee: _fee,
-          trade_date: tradeDate || undefined,
-          broker: selectedBroker || null,
-          sub_assets_type: matched?.sub_assets_type,
-          direction: canShort ? direction : 'LONG',   // 空头落 SHORT 行; 不支持做空时强制多头
-        }),
-      })
-    } catch (e) { return alert(e.message || '保存失败') }   // 后端拒绝(路由校验/查重)要给用户看到
+      if (trade === 'CLOSE') {
+        await fetchJSON(`/api/portfolio/${encodeURIComponent(storedCode)}/actions`, {
+          method: 'POST',
+          body: JSON.stringify({
+            action_type: 'CLOSE', direction: canShort ? direction : 'LONG',
+            price: _costPrice, shares: _shares, fee: _fee,
+            trade_date: tradeDate || undefined,
+            broker: selectedBroker || null, note: '',
+          }),
+        })
+      } else {
+        await fetchJSON('/api/portfolio', {
+          method: 'POST',
+          body: JSON.stringify({
+            stock_code: storedCode,
+            stock_name: name.trim(),
+            shares: _shares,
+            cost_price: _costPrice,
+            fee: _fee,
+            trade_date: tradeDate || undefined,
+            broker: selectedBroker || null,
+            sub_assets_type: matched?.sub_assets_type,
+            direction: canShort ? direction : 'LONG',   // 空头落 SHORT 行; 不支持做空时强制多头
+          }),
+        })
+      }
+    } catch (e) { return alert(e.message || '保存失败') }   // 后端拒绝(路由校验)要给用户看到
     onDone?.()
   }
 
@@ -227,40 +241,24 @@ export function AddFundForm({ sub, typeKey, onDone, onCancel, brokers = [] }) {
             placeholder="自动带出" />
         </div>
 
-        {/* 方向: 多红/空绿, 与股票/期货开仓表单同款。中国基金/场外基金不支持做空 → 空按钮禁用 */}
-        <div className="flex flex-col gap-1 shrink-0">
-          <label className="text-[0.8571rem] text-text-dim whitespace-nowrap">方向</label>
-          <div className="flex gap-1">
-            {[['LONG', '多'], ['SHORT', '空']].map(([d, label]) => {
-              const disabled = d === 'SHORT' && !canShort
-              return (
-                <button key={d} type="button" disabled={disabled}
-                  onClick={() => setDirection(d)}
-                  title={disabled ? '中国基金/场外基金不支持做空' : d === 'LONG' ? '买入/申购(看涨)' : '卖出开仓(看跌, 价跌=赚)'}
-                  className={`px-2.5 py-1.5 rounded-md text-[0.8571rem] font-semibold border transition-colors
-                    ${disabled
-                      ? 'opacity-40 cursor-not-allowed border-border text-text-dim'
-                      : direction === d
-                        ? d === 'LONG' ? 'bg-bull/20 text-bull border-bull/60' : 'bg-bear/20 text-bear border-bear/60'
-                        : 'border-border text-text-dim hover:text-text cursor-pointer'}`}>
-                  {label}
-                </button>
-              )
-            })}
-          </div>
+        {/* 统一交易类型 + 多空方向; 中国基金/场外基金不支持做空 → 空按钮禁用 */}
+        <div className="flex gap-2 shrink-0">
+          <TradePicker actionType={trade} direction={direction}
+            onAction={setTrade} onDirection={setDirection} inp={inp}
+            disableShort={!canShort} />
         </div>
 
-        {/* 申购净值(场外) / 买入单价(场内): 先价格后数量; 场外的份额走自动确认份额(见下) */}
+        {/* 申购净值(场外) / 买入单价(场内) / 平仓价: 先价格后数量 */}
         <div className="flex flex-col gap-1 flex-1 min-w-[68px]">
           <label className="text-[0.8571rem] text-text-dim whitespace-nowrap">
-            {isInlineFund
+            {trade === 'CLOSE' ? `平仓价 ${curSymbol}` : isInlineFund
               ? `${direction === 'SHORT' ? '开仓价' : '买入单价'} ${curSymbol}`
               : `申购净值 ${curSymbol}`}
           </label>
           <input type="number" step="0.0001" value={unitPrice} onChange={e => setUnitPrice(e.target.value)}
             className={`${inp} w-full font-mono`} placeholder="3.4915" />
         </div>
-        {isInlineFund && (
+        {(isInlineFund || trade === 'CLOSE') && (
           <div className="flex flex-col gap-1 flex-1 min-w-[68px]">
             <label className="text-[0.8571rem] text-text-dim whitespace-nowrap">份额</label>
             <input type="number" step="0.0001" value={shares} onChange={e => setShares(e.target.value)}
@@ -370,7 +368,7 @@ export function AddFundForm({ sub, typeKey, onDone, onCancel, brokers = [] }) {
         {isInlineFund && (
           <div className="flex flex-col gap-1 flex-1 min-w-[104px]">
             <label className="text-[0.8571rem] text-text-dim whitespace-nowrap">
-              {direction === 'SHORT' ? '开仓日期' : '买入日期'}
+              {trade === 'CLOSE' ? '平仓日期' : (direction === 'SHORT' ? '开仓日期' : '买入日期')}
             </label>
             <input type="date" value={tradeDate} onChange={e => setTradeDate(e.target.value)}
               className={`${inp} w-full font-mono`} />
@@ -386,7 +384,7 @@ export function AddFundForm({ sub, typeKey, onDone, onCancel, brokers = [] }) {
           </div>
         )}
         <button onClick={submit} className="shrink-0 px-3 py-1.5 rounded-md bg-accent text-bg font-semibold text-[0.9286rem] hover:opacity-90 cursor-pointer">
-          {direction === 'SHORT' ? '开仓' : '保存'}
+          {trade === 'CLOSE' ? '平仓' : (direction === 'SHORT' ? '开仓' : '保存')}
         </button>
         <button onClick={onCancel} className="shrink-0 px-2.5 py-1.5 rounded-md border border-border text-text-dim text-[0.9286rem] hover:text-text cursor-pointer">
           取消
@@ -412,7 +410,8 @@ export function AddFundForm({ sub, typeKey, onDone, onCancel, brokers = [] }) {
           {toHoldings
             ? ` · 估值类型 ${vtype || '(未配)'} → 计入持仓账本(holdings)`
             : matched ? ` · 估值类型 ${vtype || '(未配)'} → 计入场外账本` : ''}
-          {direction === 'SHORT' && <> · 做空: 卖出开仓、买入平仓, 价跌=赚; 仅海外场内基金支持, 流水的开仓/平仓在该行记</>}
+          {trade === 'CLOSE' && <> · 平仓没有持仓也可以补录流水</>}
+          {direction === 'SHORT' && <> · 做空: 卖出开仓、买入平仓, 价跌=赚; 仅海外场内基金支持</>}
         </div>
       )}
 

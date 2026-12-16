@@ -14,7 +14,7 @@ from database import (
     get_position_actions, add_position_action, update_position_action, delete_position_action,
     list_brokers, get_futures_product,
     get_assets_classify_row, is_derivative_kind, main_assets_type_of,
-    get_thesis, list_theses, set_thesis, delete_thesis,
+    get_thesis, list_theses, set_thesis, delete_thesis, _broker_account_id_of,
     save_portfolio_snapshot, list_snapshots_between,
 )
 from services.market_data import (
@@ -1555,14 +1555,11 @@ async def create_holding(data: HoldingCreate):
             raise HTTPException(
                 400, f"「{cls_row.get('sub_assets_type_name') or sat}」估值类型为 "
                      f"{cls_row.get('valuation_type') or '(未配置)'}，应记入场外账本，请走对应录入入口")
-    # strict=True: 建仓查重只看本方向的行 —— 同代码另一方向(空头)的行不算重复,
-    # 且不能借 get_holding 的"任意第一行"兜底误判成已存在。
-    existing = await get_holding(stock_code, direction=direction, strict=True)
-    # 还有持仓 → 真重复, 让用户走「加仓」。shares=0 的已清仓标的允许从这里重新建仓,
-    # 复用原有交易历史 (FIFO 续上, 之前的已实现盈亏保留)。
-    # 双向: 同合约另一方向的行不算重复 —— 多空各一行是本设计的前提。
-    if existing and (existing.get("shares") or 0) > 0:
-        raise HTTPException(400, f"持仓 {stock_code} ({'多' if direction == 'LONG' else '空'}) 已存在，请用「加仓」补仓")
+    # 查重只看同一资金账户 + 同方向: 不同券商可以持有同一标的; 同券商同方向 OPEN
+    # 只追加流水并重算, 不再要求走「加仓」。
+    acct_id = await _broker_account_id_of(data.broker)
+    existing = await get_holding(stock_code, direction=direction, strict=True,
+                                 broker_account_id=acct_id)
 
     name = data.stock_name or (existing.get("stock_name") if existing else None)
     if not name:
@@ -1842,36 +1839,38 @@ async def create_action(stock_code: str, data: ActionCreate):
     _direction = (data.direction or "").upper() or None
     if is_open_close and not _direction:
         raise HTTPException(400, "期货/期权的开仓/平仓/行权必须带方向(多/空)")
-    holding = await get_holding(stock_code, direction=_direction)
-    if not holding:
-        # direction 未带(普通买卖)时兜底任意一行 —— 命中后**继承该行的方向**落库:
-        # 股票建仓行也是 LONG(open 统一带方向), 后续 BUY/SELL 不继承就会被 direction
-        # 过滤隔离成两本账, 且 update_holding(direction=None) 匹配不到 LONG 行(实测持仓行不更新)。
+    holding = await get_holding(stock_code, direction=_direction,
+                                broker_account_id=await _broker_account_id_of(data.broker))
+    if not holding and _direction is None:
+        # direction 未带时兜底任意一行, 继承该行方向落库。
         holding = await get_holding(stock_code)
-        if not holding:
-            raise HTTPException(404, f"持仓 {stock_code} 不存在")
+    if not holding:
+        # 无持仓也允许录入流水(交易下拉统一 OPEN/CLOSE); 只落 action, 不重算持仓。
+        _direction = _direction or "LONG"
+        holding = None
     if not _direction:
         _direction = (holding.get("direction") or "").upper() or None
     # 股票空头行: 只收 开仓/平仓(卖出开仓/买入平仓), 买卖(BUY/SELL)属于多头行
-    is_short_stock = ((holding.get("direction") or "").upper() == "SHORT"
+    is_short_stock = (holding is not None
+                      and (holding.get("direction") or "").upper() == "SHORT"
                       and not is_derivative_kind(holding.get("main_assets_type")))
     if is_short_stock and not is_open_close:
         raise HTTPException(400, "空头持仓请用 开仓/平仓 记录(卖出开仓、买入平仓)")
-    if not is_open_close:
+    if holding and not is_open_close:
         _check_shares(stock_code, data.shares,
                       allow_fraction=await _nav_valued(holding.get("sub_assets_type")))
     is_split = (data.action_type or "").upper() in ("SPLIT", "STOCK_SPLIT", "REVERSE_SPLIT")
     if is_split and not (data.price and data.price > 0):
         raise HTTPException(400, "拆合股请在价格栏填比例(新股数/旧股数): 1 拆 4 填 4, 10 合 1 填 0.1")
     mult = (data.contract_multiplier
-            or (holding.get("trade_amount") if is_open_close else None))
+            or (holding.get("trade_amount") if holding and is_open_close else None))
     _fee, _tax = data.fee, data.tax
     if not is_split and (_fee is None or _tax is None):
         _af, _at = await _auto_fee_tax(
             stock_code, data.action_type, data.price, data.shares, data.broker,
             data.trade_date, direction=_direction,
             option_type=(data.option_type or "").upper() or None,
-            sub=holding.get("sub_assets_type"))
+            sub=(holding or {}).get("sub_assets_type"))
         if _fee is None:
             _fee = _af
         if _tax is None:
@@ -1895,7 +1894,8 @@ async def create_action(stock_code: str, data: ActionCreate):
         option_type=(data.option_type or "").upper() if data.option_type else None,
         name=(holding or {}).get("stock_name"),
     )
-    await _recompute_holding(stock_code, direction=_direction)
+    if holding:
+        await _recompute_holding(stock_code, direction=_direction)
     return {"message": "记录已添加"}
 
 

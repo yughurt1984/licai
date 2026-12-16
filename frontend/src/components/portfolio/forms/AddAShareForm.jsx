@@ -4,6 +4,7 @@ import { brokersOfType, usTodayDate } from '../../../helpers'
 import { STOCK_MARKETS } from '../constants'
 import { currencySymbol, stockCodeForMarket } from '../helpers'
 import { AssetClassPicker, subMarket, useAssetClass } from './AssetClassPicker'
+import { TradePicker } from '../atoms'
 
 // 美股日期按美东交易日(券商成交记录上的那天), 其余市场按本地日期(A 股原逻辑不变)
 const defaultDate = (market) => market === 'US' ? usTodayDate() : new Date().toISOString().slice(0, 10)
@@ -36,6 +37,7 @@ export function AddAShareForm({ sub, initialMarket = 'A', onDone, onCancel, brok
   // 方向(参考期货模式): 做多 = 普通股票行(买入语义); 做空 = 空头行 —— 后端记
   // direction=SHORT + OPEN 流水(卖出开仓), 盈亏按方向镜像。做多不落 direction(存量多头无方向列)。
   const [direction, setDirection] = useState('LONG')
+  const [trade, setTrade] = useState('OPEN')
   const [feeTouched, setFeeTouched] = useState(false)   // 用户手改过税费就不再自动覆盖
   const feeTouchedRef = useRef(false)
   useEffect(() => { feeTouchedRef.current = feeTouched }, [feeTouched])
@@ -109,16 +111,17 @@ export function AddAShareForm({ sub, initialMarket = 'A', onDone, onCancel, brok
     if (!stockCode || !(price > 0) || !(sh > 0)) return
     const t = setTimeout(async () => {
       try {
-        // 费用按真实交易方向估: 做空的开仓是卖出(印花税在卖出腿)
+        // 费用按真实资金方向估: 多头平仓/空头开仓都是卖出。
+        const cashAction = (trade === 'OPEN') !== (direction === 'SHORT') ? 'OPEN' : 'CLOSE'
         const q = await fetchJSON(`/api/portfolio/fee-estimate?stock_code=${encodeURIComponent(stockCode)}` +
           `&price=${price}&shares=${sh}&broker=${encodeURIComponent(broker || '')}` +
-          `&action=${direction === 'SHORT' ? 'CLOSE' : 'OPEN'}` +
+          `&action=${cashAction}` +
           `&trade_date=${encodeURIComponent(form.tradeDate || '')}`)
         if (q?.fee != null && !feeTouchedRef.current) setForm(f => ({ ...f, fee: String(q.fee) }))
       } catch { /* 估算失败就留空(后端按费率自动算兜底) */ }
     }, 300)
     return () => clearTimeout(t)
-  }, [market, form.code, form.cost, form.shares, broker, form.tradeDate, direction])
+  }, [market, form.code, form.cost, form.shares, broker, form.tradeDate, direction, trade])
 
   const submit = async () => {
     const meta = STOCK_MARKETS[market]
@@ -129,7 +132,9 @@ export function AddAShareForm({ sub, initialMarket = 'A', onDone, onCancel, brok
     if (market === 'HK' && !/^\d{5}\.HK$/.test(stockCode)) return alert('请输入港股5位代码')
     if (market === 'US' && !/^[A-Z0-9.]{1,8}\.US$/.test(stockCode)) return alert('请输入美股Ticker')
     if (!form.shares || parseFloat(form.shares) < meta.minShares) return alert(`持仓数量至少${meta.minShares}`)
-    if (!form.cost || parseFloat(form.cost) <= 0) return alert(`请输入${direction === 'SHORT' ? '开仓' : '成本'}价`)
+    if (!form.cost || parseFloat(form.cost) <= 0) {
+      return alert(`请输入${trade === 'OPEN' ? (direction === 'SHORT' ? '开仓' : '成本') : '平仓'}价`)
+    }
     setSubmitting(true)
     try {
       // 名称兜底: 输入过程中没查到的(未登记/instruments 负缓存), 提交时再走一次底稿+instruments。
@@ -139,20 +144,32 @@ export function AddAShareForm({ sub, initialMarket = 'A', onDone, onCancel, brok
         name = await fetchName(form.code, market)
         if (name) setForm(f => ({ ...f, name }))
       }
-      const res = await api.addHolding({
-        stock_code: stockCode, stock_name: name,
-        sub_assets_type: matched?.sub_assets_type || (market === 'HK' ? 'hk_comm_stock' : market === 'US' ? 'us_comm_stock' : 'a_comm_stock'),
-        shares: parseFloat(form.shares), cost_price: parseFloat(form.cost),
-        direction,  // 'LONG' / 'SHORT' 都下发, 后端按方向落库(多头=LONG/1, 空头=SHORT/0)
-        fee: form.fee !== '' && !isNaN(parseFloat(form.fee)) ? parseFloat(form.fee) : undefined,
-        trade_date: form.tradeDate || undefined,
-        broker: broker || null,
-      })
-      if (res.message) {
-        onDone?.()
-        // 添加完成后再发起行情查询: 冷启动该标的报价 + write-through 落库, 持仓页刷新即有价
-        fetchJSON(`/api/market/quote/${encodeURIComponent(stockCode)}`).catch(() => {})
-      } else alert(res.detail || '添加失败')
+      const feeVal = form.fee !== '' && !isNaN(parseFloat(form.fee)) ? parseFloat(form.fee) : undefined
+      if (trade === 'CLOSE') {
+        // 平仓统一走 action 端点; 没有持仓也能记流水(做空/补录历史)。
+        await fetchJSON(`/api/portfolio/${encodeURIComponent(stockCode)}/actions`, {
+          method: 'POST',
+          body: JSON.stringify({
+            action_type: 'CLOSE', direction,
+            price: parseFloat(form.cost), shares: parseFloat(form.shares),
+            fee: feeVal, trade_date: form.tradeDate || undefined,
+            broker: broker || null, note: '',
+          }),
+        })
+      } else {
+        await api.addHolding({
+          stock_code: stockCode, stock_name: name,
+          sub_assets_type: matched?.sub_assets_type || (market === 'HK' ? 'hk_comm_stock' : market === 'US' ? 'us_comm_stock' : 'a_comm_stock'),
+          shares: parseFloat(form.shares), cost_price: parseFloat(form.cost),
+          direction,  // 'LONG' / 'SHORT' 都下发, 后端按方向落库(多头=LONG/1, 空头=SHORT/0)
+          fee: feeVal,
+          trade_date: form.tradeDate || undefined,
+          broker: broker || null,
+        })
+      }
+      onDone?.()
+      // 添加完成后再发起行情查询: 冷启动该标的报价 + write-through 落库, 持仓页刷新即有价
+      fetchJSON(`/api/market/quote/${encodeURIComponent(stockCode)}`).catch(() => {})
     } catch (e) {
       // 后端校验不通过(持仓已存在/估值类型不对等)必须弹出来 —— 之前吞掉异常, 表现为"点了没反应"
       alert(e?.message || '添加失败')
@@ -202,25 +219,13 @@ export function AddAShareForm({ sub, initialMarket = 'A', onDone, onCancel, brok
         <input className={`${inp} w-28`} placeholder={nameLooking ? '查询中...' : '可留空'}
           value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} />
       </div>
-      {/* 方向: 多红/空绿(A股习惯涨=红), 与期货开仓表单同款交互 */}
-      <div className="flex flex-col gap-1">
-        <label className="text-[0.7857rem] text-text-dim">方向</label>
-        <div className="flex gap-1">
-          {[['LONG', '多'], ['SHORT', '空']].map(([d, label]) => (
-            <button key={d} onClick={() => setDirection(d)}
-              className={`px-2.5 py-1.5 rounded-md text-[0.8571rem] font-semibold border transition-colors cursor-pointer
-                ${direction === d
-                  ? d === 'LONG' ? 'bg-bull/20 text-bull border-bull/60' : 'bg-bear/20 text-bear border-bear/60'
-                  : 'border-border text-text-dim hover:text-text'}`}>
-              {label}{d === 'LONG' ? ' (买涨)' : ' (卖跌)'}
-            </button>
-          ))}
-        </div>
-      </div>
-      {/* 字段顺序与加仓/减仓表单一致: 先价格后数量 */}
+      {/* 统一交易类型 + 多空方向; 颜色跟随显示设置的红涨绿跌/绿涨红跌 */}
+      <TradePicker actionType={trade} direction={direction}
+        onAction={setTrade} onDirection={setDirection} inp={inp} />
+      {/* 字段顺序与开平仓表单一致: 先价格后数量 */}
       <div className="flex flex-col gap-1">
         <label className="text-[0.7857rem] text-text-dim">
-          {direction === 'SHORT' ? '开仓价' : '成本价'} <span className="text-text-muted text-[0.7143rem]">{curSymbol}</span>
+          {trade === 'OPEN' ? (direction === 'SHORT' ? '开仓价' : '成本价') : '平仓价'} <span className="text-text-muted text-[0.7143rem]">{curSymbol}</span>
         </label>
         <input type="number" className={`${inp} w-28 font-mono`}
           placeholder="12.7401" step={0.0001} value={form.cost}
@@ -243,7 +248,7 @@ export function AddAShareForm({ sub, initialMarket = 'A', onDone, onCancel, brok
       </div>
       <div className="flex flex-col gap-1">
         <label className="text-[0.7857rem] text-text-dim" title={market === 'US' ? US_DATE_HINT : undefined}>
-          {market === 'US' ? '美东交易日' : direction === 'SHORT' ? '开仓日期' : '买入日期'}
+          {market === 'US' ? '美东交易日' : trade === 'CLOSE' ? '平仓日期' : (direction === 'SHORT' ? '开仓日期' : '买入日期')}
         </label>
         <input type="date" className={`${inp} w-36 font-mono`}
           value={form.tradeDate || ''}
@@ -259,7 +264,7 @@ export function AddAShareForm({ sub, initialMarket = 'A', onDone, onCancel, brok
       </div>
       <button onClick={submit} disabled={submitting}
         className="px-4 py-1.5 rounded-md bg-accent text-bg font-medium text-[0.9286rem] hover:opacity-90 transition-opacity disabled:opacity-50 cursor-pointer">
-        {submitting ? '...' : direction === 'SHORT' ? '开仓' : '确认'}
+        {submitting ? '...' : trade === 'OPEN' ? '开仓' : '平仓'}
       </button>
       <button onClick={onCancel}
         className="px-3 py-1.5 rounded-md border border-border text-text-dim text-[0.9286rem] hover:text-text transition-colors cursor-pointer">
@@ -269,7 +274,8 @@ export function AddAShareForm({ sub, initialMarket = 'A', onDone, onCancel, brok
         {market ? STOCK_MARKETS[market].hint : '代码格式随匹配到的市场而定'}
         {' · '}{direction === 'SHORT' ? '开仓价' : '成本价'}按{matched?.currency || 'CNY'}({curSymbol})录入，总资产自动折人民币
         {market === 'US' && <> · 日期按美东填({US_DATE_HINT})</>}
-        {direction === 'SHORT' && <> · 做空: 卖出开仓、买入平仓, 价跌=赚; 流水在该行「开仓/平仓」里记</>}
+        {trade === 'CLOSE' && <> · 平仓没有持仓也可以补录流水</>}
+        {direction === 'SHORT' && <> · 做空: 卖出开仓、买入平仓, 价跌=赚</>}
       </div>
     </div>
   )

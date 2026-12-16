@@ -54,7 +54,7 @@ CREATE TABLE IF NOT EXISTS holdings (
     trade_amount SMALLINT,               -- 期货/期权每手乘数, 关联 symbol_dict.trade_amount
     trade_at TIMESTAMPTZ,                -- 建仓时间
     created_at TIMESTAMPTZ DEFAULT now(),
-    UNIQUE (user_id, code, direction)    -- 同代码多空各一行; 股票 direction NULL 互不冲突
+    UNIQUE (user_id, broker_account_id, code, direction) -- 同券商同方向一行; 不同券商可持有同一标的
 );
 
 CREATE TABLE IF NOT EXISTS trade_log (

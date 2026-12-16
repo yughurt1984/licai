@@ -180,17 +180,6 @@ export default function UnifiedPortfolio({ holdings, loading = false, onEdit, on
     // 持仓行(A股/期货/期权/基金/固收, src=holding) → App 的 EditModal(shares/成本/最新价/删除)
     if (row.src === 'holding') onEdit?.(row._raw)
   }
-  const handleAddLot = (row) => {
-    if (row.type === 'A') return  // A股 走 TransactionHistory
-    if (row.type === 'T' || row.type === 'O') return show('futLot', row._raw)  // 期货/期权: 同向 OPEN
-    onHistory?.(row._raw, 'OPEN')  // 基金/固收持仓: 买入=持仓流水预选 开仓(OPEN)
-  }
-  const handleCloseLot = (row) => {
-    if (row.type === 'T' || row.type === 'O') show('futClose', row._raw)       // 平仓 CLOSE
-  }
-  const handleReduceLot = (row) => {
-    onHistory?.(row._raw, 'CLOSE') // 基金/固收持仓: 卖出=持仓流水预选 平仓(CLOSE)
-  }
   const handleShowActions = (row) => {
     if (row.type === 'A') return
     onHistory?.(row._raw)   // 流水=position_actions(按代码)
@@ -198,11 +187,10 @@ export default function UnifiedPortfolio({ holdings, loading = false, onEdit, on
 
   // 行内操作的一整套回调。RowActions 的入参本来就是这几个, 所以整体传,
   // 不在 HoldingRow 上摊成九个 prop。
-  // onHistory(raw, preset): A股 买入/卖出按钮打开流水弹窗并预选方向, preset 挂在 raw 上带给 App。
+  // onHistory(raw, preset): 全部资产统一打开流水弹窗并预选开仓/平仓。
   const rowActions = {
     onEdit: handleEdit,
     onHistory: (raw, preset) => onHistory?.(preset ? { ...raw, presetType: preset } : raw), onRemove: removeAsset,
-    onAddLot: handleAddLot, onReduceLot: handleReduceLot, onCloseLot: handleCloseLot,
     onShowActions: handleShowActions,
     onKline: (h) => show('kline', h),
     onThesis: (r) => show('thesis', r),

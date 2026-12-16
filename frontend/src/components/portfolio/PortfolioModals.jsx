@@ -6,7 +6,6 @@ import { AddFundForm } from './forms/AddFundForm'
 import { AddFuturesForm } from './forms/AddFuturesForm'
 import { AddFixIncomeForm } from './forms/AddFixIncomeForm'
 import { AssetEntryMenu } from './forms/AssetEntryMenu'
-import { FuturesLotRow } from './forms/FuturesLotRow'
 
 // 持仓页的全部弹窗与内联表单, 一处收口。开关状态来自 usePortfolioModals 的
 // open/show/hide, 这里只负责"开着的那个渲染成什么"。
@@ -16,7 +15,6 @@ import { FuturesLotRow } from './forms/FuturesLotRow'
 export function PortfolioModals({
   open, show, hide, brokers,
   onAdd,                 // 新增完成: 通知外层刷新 holdings(固收已并入持仓)
-  onRealizedChanged,     // 影响已实现的改动(加减仓/流水)
   onThesisSaved,         // 买入逻辑存好: 重拉有逻辑的代码集合
 }) {
   const addTarget = open.add
@@ -66,18 +64,6 @@ export function PortfolioModals({
         </div>
       )}
 
-
-      {/* 期货/期权: 加仓(同向 OPEN) / 平仓(CLOSE), 走持仓流水端点 */}
-      {open.futLot && (
-        <FuturesLotRow holding={open.futLot} mode="add"
-          onDone={() => { hide('futLot'); onAdd?.(); onRealizedChanged() }}
-          onCancel={() => hide('futLot')} />
-      )}
-      {open.futClose && (
-        <FuturesLotRow holding={open.futClose} mode="close"
-          onDone={() => { hide('futClose'); onAdd?.(); onRealizedChanged() }}
-          onCancel={() => hide('futClose')} />
-      )}
 
       {open.kline && (
         <StockKlineModal holding={open.kline} onClose={() => hide('kline')} />

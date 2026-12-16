@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { fetchJSON } from '../../../hooks/useApi'
 import { brokersOfType } from '../../../helpers'
 import { AssetClassPicker, useAssetClass } from './AssetClassPicker'
+import { TradePicker } from '../atoms'
 
 // 衍生品开仓表单(品种 + 月份拼接模式): 顶部标签(大类名)来自 assets_classify, 资产类型
 // 默认期货/币种默认 CNY; 全部字段压缩在**一行**内(窄屏自动折行兜底):
@@ -29,6 +30,7 @@ export function AddFuturesForm({ sub, brokers, onDone, onCancel }) {
   const [product, setProduct] = useState(null)        // 品种行 {code,name,exchange,trade_amount,margin_rate,open_fee_rate,...}
   const [month, setMonth] = useState('')
   const [direction, setDirection] = useState('LONG')  // LONG(多,红) | SHORT(空,绿)
+  const [trade, setTrade] = useState('OPEN')
   const [lots, setLots] = useState('1')
   const [multiplier, setMultiplier] = useState('')
   const [price, setPrice] = useState('')
@@ -137,9 +139,22 @@ export function AddFuturesForm({ sub, brokers, onDone, onCancel }) {
         sub_assets_type: subType || undefined,   // 分类归口目录(valuation_type=quote 路由校验 + 统一命名)
       }
       if (broker) body.broker = broker
-      if (fee !== '' && parseFloat(fee) >= 0) body.fee = parseFloat(fee)   // 留空 = 后端按品种费率自动
-      await fetchJSON('/api/portfolio', { method: 'POST', body: JSON.stringify(body) })
-      onDone('开仓成功')
+      if (fee !== '' && parseFloat(fee) >= 0) body.fee = parseFloat(fee)   // 留空 = 后端按券商档案自动
+      if (trade === 'CLOSE') {
+        await fetchJSON(`/api/portfolio/${encodeURIComponent(thscode)}/actions`, {
+          method: 'POST',
+          body: JSON.stringify({
+            action_type: 'CLOSE', direction, price: px, shares: sh,
+            contract_multiplier: mult,
+            fee: body.fee, trade_date: tradeDate,
+            broker: broker || null, note: '',
+          }),
+        })
+        onDone('平仓成功')
+      } else {
+        await fetchJSON('/api/portfolio', { method: 'POST', body: JSON.stringify(body) })
+        onDone('开仓成功')
+      }
     } catch (e) { setErr(e.message) } finally { setBusy(false) }
   }
 
@@ -182,24 +197,8 @@ export function AddFuturesForm({ sub, brokers, onDone, onCancel }) {
           <input className={`${inp} w-full font-sans`} placeholder={searching ? '查询中…' : '自动带出'}
             value={name} onChange={e => setName(e.target.value)} />
         </div>
-        <div className="flex flex-col gap-0.5">
-          <label className="text-[0.7857rem] text-text-muted">{isOpt ? '方向(权利方/义务方)' : '方向'}</label>
-          <div className="flex gap-0.5">
-            {(isOpt
-              ? [['LONG', '权利方', '买期权(权利方): 付权利金, 最大亏损=权利金'],
-                 ['SHORT', '义务方', '卖期权(义务方/写权): 收权利金, 有履约义务(卖方保证金由券商另行计)']]
-              : [['LONG', '多', '买涨: 价格涨=盈利'], ['SHORT', '空', '卖跌: 价格跌=盈利']]
-            ).map(([d, label, tip]) => (
-              <button key={d} onClick={() => setDirection(d)} title={tip}
-                className={`px-3 py-1.5 rounded text-[1rem] font-semibold border transition-colors cursor-pointer
-                  ${direction === d
-                    ? d === 'LONG' ? 'bg-bull/20 text-bull border-bull/60' : 'bg-bear/20 text-bear border-bear/60'
-                    : 'border-border text-text-dim hover:text-text'}`}>
-                {label}
-              </button>
-            ))}
-          </div>
-        </div>
+        <TradePicker actionType={trade} direction={direction}
+          onAction={setTrade} onDirection={setDirection} inp={inp} />
         {isOpt && (
           <div className="flex flex-col gap-0.5">
             <label className="text-[0.7857rem] text-text-muted">类型(C/P)</label>
@@ -230,7 +229,7 @@ export function AddFuturesForm({ sub, brokers, onDone, onCancel }) {
         </div>
         {field('手数', lots, setLots, '1', '1')}
         {!isOpt && field('乘数', multiplier, setMultiplier, product?.trade_amount ? String(product.trade_amount) : '5', '1')}
-        {field('开仓价', price, setPrice, '现价', '0.01', 'number', 'w-[78px]')}
+        {field(trade === 'CLOSE' ? '平仓价' : '开仓价', price, setPrice, '现价', '0.01', 'number', 'w-[78px]')}
         {field('手续费', fee, setFee, '自动', '0.01')}
         {!isOpt && (
           <div className="flex flex-col gap-0.5">
@@ -252,7 +251,7 @@ export function AddFuturesForm({ sub, brokers, onDone, onCancel }) {
         <div className="flex gap-1 pb-0.5">
           <button onClick={submit} disabled={busy || !product}
             className={`px-3 py-1 rounded-md bg-accent text-bg text-[0.9286rem] font-medium ${busy || !product ? 'opacity-50 cursor-not-allowed' : 'hover:opacity-90 cursor-pointer'}`}>
-            {busy ? '开仓中…' : '开仓'}
+            {busy ? (trade === 'CLOSE' ? '平仓中…' : '开仓中…') : (trade === 'CLOSE' ? '平仓' : '开仓')}
           </button>
           <button onClick={onCancel}
             className="px-2 py-1 rounded-md border border-border text-text-dim text-[0.9286rem] hover:text-text cursor-pointer">取消</button>
@@ -267,8 +266,8 @@ export function AddFuturesForm({ sub, brokers, onDone, onCancel }) {
       )}
       {err && <p className="text-[0.8929rem] text-bear m-0 mt-1 truncate" title={err}>{err}</p>}
       <p className="text-[0.7857rem] text-text-muted m-0 mt-1 truncate"
-        title="品种在 symbol_dict 维护(code=CU, exchange=SHF, trade_amount=每手乘数); 费率/保证金率在 assets_classify 按资产小类维护; 手续费留空按分类比例费率自动(没配则回退券商档案); 同一合约多空各占一行, 再次开仓同合约同方向请在该行点「加仓」">
-        同一合约多空各占一行 · 再次开仓同合约同方向在该行「加仓」 · 手续费留空按分类费率自动
+        title="品种在 symbol_dict 维护(code=CU, exchange=SHF, trade_amount=每手乘数); 手续费按券商档案费率档计算; 交易类型统一选开仓/平仓, 平仓没有持仓也可补录流水">
+        同一合约多空各占一行 · 不同券商可各持一行 · 交易类型统一开仓/平仓
       </p>
     </div>
   )
